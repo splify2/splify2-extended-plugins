@@ -1,6 +1,6 @@
 {
-  "expires": "2027-01-04T20:56:25Z",
-  "generated": "2026-12-05T20:56:25Z",
+  "expires": "2027-01-04T22:47:42Z",
+  "generated": "2026-12-05T22:47:42Z",
   "mirrors": [
     "https://splify2.github.io/splify2-extended-plugins/",
     "https://cdn.jsdelivr.net/gh/splify2/splify2-extended-plugins@gh-pages/"
@@ -32,6 +32,106 @@
           "provides": {},
           "released": "2026-11-11T08:16:35Z",
           "version": "1.0.0"
+        }
+      ]
+    },
+    "recheck": {
+      "description": "Адаптивная обработка прямого трафика в NFQUEUE",
+      "key_role": "plugins",
+      "license": "GPL-3.0-only AND LicenseRef-ReCheck-Proprietary",
+      "name": "ReCheck",
+      "tags": [
+        "dpi"
+      ],
+      "type": "plugin",
+      "versions": [
+        {
+          "assets": {
+            "aarch64_cortex-a53": {
+              "installed": 3014785,
+              "path": "recheck/0.2.1/recheck-0.2.1-aarch64_cortex-a53.s2p",
+              "sha256": "d279fd4ed45fb8412e4d656416a483d63f46add629d9bd0e539c0c8b64d8aad6",
+              "size": 1272493
+            },
+            "aarch64_cortex-a72": {
+              "installed": 3014545,
+              "path": "recheck/0.2.1/recheck-0.2.1-aarch64_cortex-a72.s2p",
+              "sha256": "54d4a84f445820891feafaa611c777dce0b15b5eee82049921d881c428598a45",
+              "size": 1269807
+            },
+            "aarch64_generic": {
+              "installed": 3014638,
+              "path": "recheck/0.2.1/recheck-0.2.1-aarch64_generic.s2p",
+              "sha256": "d4d2e0777e0718d8e44d1e11e6531c29ca1e7d98e56b661139f76b1ac4b9bb77",
+              "size": 1272304
+            },
+            "arm_cortex-a7_neon-vfpv4": {
+              "installed": 3048931,
+              "path": "recheck/0.2.1/recheck-0.2.1-arm_cortex-a7_neon-vfpv4.s2p",
+              "sha256": "ce0e828bc79249457230f0c0038c176ebb7a9240d12dccfefce63a85ef59923c",
+              "size": 1314274
+            },
+            "arm_cortex-a9": {
+              "installed": 3132368,
+              "path": "recheck/0.2.1/recheck-0.2.1-arm_cortex-a9.s2p",
+              "sha256": "fe7497c12cd9e7fc97c217cad407115d0f8a12b4b1a7fccb57462fdb1ffbc3ac",
+              "size": 1329686
+            },
+            "arm_cortex-a9_neon": {
+              "installed": 3049837,
+              "path": "recheck/0.2.1/recheck-0.2.1-arm_cortex-a9_neon.s2p",
+              "sha256": "1c9d2a1a9e9284a29dbb02f75f58326be42adabd7542e30844da0424de271dbe",
+              "size": 1314138
+            },
+            "arm_cortex-a9_vfpv3-d16": {
+              "installed": 3049842,
+              "path": "recheck/0.2.1/recheck-0.2.1-arm_cortex-a9_vfpv3-d16.s2p",
+              "sha256": "45fde066a023804b184c3573fbd7e387957fd4449773a432ee4fb5f24ba21835",
+              "size": 1314136
+            },
+            "mips_24kc": {
+              "installed": 3530439,
+              "path": "recheck/0.2.1/recheck-0.2.1-mips_24kc.s2p",
+              "sha256": "64835620caf0722c315099c51ec19d69fc3e7029e09aea52afeb1b696f8da51d",
+              "size": 1286863
+            },
+            "mipsel_24kc": {
+              "installed": 3530649,
+              "path": "recheck/0.2.1/recheck-0.2.1-mipsel_24kc.s2p",
+              "sha256": "aed0aabbc8b51e5d48267b321ddbd7b30cfec5dcf05800e526104b2ebfd84afb",
+              "size": 1283103
+            },
+            "x86_64": {
+              "installed": 3011493,
+              "path": "recheck/0.2.1/recheck-0.2.1-x86_64.s2p",
+              "sha256": "9cbf257639cf2ebba9819f8db5febaf1ee6c0a63db08e8c5f09d4ef986e9c460",
+              "size": 1348188
+            }
+          },
+          "compat": {
+            "splify2-api": "^1.0",
+            "steer-api": "^1.7"
+          },
+          "provides": {
+            "commands": [
+              "recheck-forget",
+              "recheck-info"
+            ],
+            "kinds": [
+              "recheck"
+            ]
+          },
+          "released": "2026-12-05T22:47:42Z",
+          "requires": {
+            "system": [
+              "libopenssl3",
+              "ca-bundle",
+              "kmod-nft-queue",
+              "kmod-nfnetlink-queue",
+              "kmod-nf-conntrack-netlink"
+            ]
+          },
+          "version": "0.2.1"
         }
       ]
     },

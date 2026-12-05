@@ -151,6 +151,7 @@ int dpi_udp_quic_fake(const uint8_t *b,size_t n,const struct dpi_recipe *r,struc
          (r->count==2&&r->mods[0].kind==DPI_MOD_FAKE_STUN&&r->mods[1].kind==DPI_MOD_FAKE_QUIC))||!dpi_backend_supported(r,17)||
        dpi_udp_message(p.pl,p.pl_len,&message)!=1||!message.request)return 0;
     const struct dpi_modification *mod=&r->mods[r->count-1];
+    if(mod->position!=DPI_UDP_FRESH)return 0; /* Raw discovery обслуживает backend.c. */
     if(r->count==2){struct dpi_recipe stun=*r;stun.count=1;
         int built=dpi_backend_build(b,n,&stun,batch);if(built<=0)return built;}
     uint8_t body[1200];
@@ -172,7 +173,9 @@ int dpi_quic_backend(const uint8_t *b, size_t n, const struct dpi_recipe *r,
         return 0;
     if (opened->wire.type != DPI_QUIC_INITIAL || opened->wire.packet_length > p.pl_len)
         return 0;
-    for(unsigned i=0;i<r->count;++i)if(r->mods[i].kind==DPI_MOD_FAKE_STUN)return 0;
+    for(unsigned i=0;i<r->count;++i)
+        if(r->mods[i].kind==DPI_MOD_FAKE_STUN||
+           (r->mods[i].kind==DPI_MOD_FAKE_QUIC&&r->mods[i].position==DPI_UDP_RAW_DBANK))return 0;
     struct dpi_quic_crypto_span spans[DPI_QUIC_CRYPTO_FRAMES];
     unsigned count;
     size_t padding;
@@ -182,6 +185,10 @@ int dpi_quic_backend(const uint8_t *b, size_t n, const struct dpi_recipe *r,
     for (unsigned i = 0; i < r->count; ++i) {
         const struct dpi_modification *m = &r->mods[i];
         if (m->kind == DPI_MOD_FAKE_QUIC) {
+            if(m->position==DPI_UDP_RAW_DEFAULT620){
+                static const uint8_t default620[620]={0x40};
+                return dpi_udp_raw_repeat(b,&p,default620,sizeof(default620),m->repeats,batch);
+            }
             for (unsigned j = 0; j < m->repeats; ++j) {
                 size_t bytes;
                 if (batch->count == DPI_BACKEND_BATCH ||

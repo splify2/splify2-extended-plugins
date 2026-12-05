@@ -24,6 +24,8 @@ int dpi_backend_record(const uint8_t *,size_t,const struct dpi_recipe *,const ui
 int dpi_backend_tail(const uint8_t *,size_t,size_t offset,struct dpi_batch *);
 /* Public checksum helper for controlled packet tests, input must parse as L3. */
 int dpi_packet_checksums(uint8_t *packet, size_t length);
+/* Одна сборка UDP-пакета, затем побайтовые копии; оригинал не заменяется. */
+int dpi_udp_raw_repeat(const uint8_t *,const struct pkt *,const uint8_t *,size_t,unsigned,struct dpi_batch *);
 int dpi_raw_open(struct dpi_raw *raw, uint32_t skip_mark, const char *interface);
 void dpi_raw_close(struct dpi_raw *raw);
 int dpi_raw_send(struct dpi_raw *raw, const struct dpi_batch *batch, uint32_t packet_mark);

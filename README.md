@@ -25,4 +25,4 @@ ReCheck требует **steer ≥ 2.4** (`steer-api ^1.7`) и **OpenSSL ≥ 3.2
 Для сборки нужны `s2p`, Go ≥ 1.22 и Docker-образ ядра (`docker build -t steer-builder:wolfssl /путь/к/steer/build`).
 `RECHECK_SRC` должен поддерживать `--panel-fd3` (ветка `steer-plugin`); без `STEER_ARCH` собираются все десять целей ReCheck.
 Если движок уже собран этим же рецептом ядра, задайте `STEER_ARCH` и `RECHECK_ENGINE` — путь к соответствующему `steer-dpi-live`.
-Если в прежнем индексе уже опубликован ReCheck 0.3.0, переход на 0.2.1 не будет обычным обновлением: проверьте выбор версии перед выпуском.
+ReCheck 0.3.0: честная проверка видео (отдельно сайт и медиахост, TCP и QUIC) и рецепты по стратегиям zapret2 и Zapret Manager.

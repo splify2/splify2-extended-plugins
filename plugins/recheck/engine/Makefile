@@ -4,8 +4,9 @@ CFLAGS ?= -O2 -std=c11 -Wall -Wextra -Werror -Wpedantic
 CORE = src/path.c src/migration.c src/ctwire.c src/pkt.c src/udp.c src/table.c src/quic_wire.c src/hello.c src/detector.c src/picker.c src/monitor.c src/nfqws2_plan.c src/composer.c src/predict.c src/backend.c src/nfqueue.c src/state.c
 VENDOR = vendor/zapret2/tcp_options.c
 LIBSRC = $(CORE) $(VENDOR)
+PROBE_SRC = src/probe.c src/h3.c src/quic_wire.c src/udp.c src/table.c src/pkt.c
 QUIC_CRYPTO = src/h3.c src/quic_crypto.c src/quic_transform.c src/quic_session.c
-TLS_FLAGS = $(shell pkg-config --cflags --libs openssl)
+TLS_FLAGS = $(shell pkg-config --cflags --libs openssl 2>/dev/null || echo -lssl -lcrypto)
 .PHONY: wan-event-test all nfq-burst-test hot-bench live live-sanitize test probe-test quic-test udp-test quic-netns-test netns-test watch-netns-test sanitize quic-sanitize clean
 all: build/steer-dpi-replay build/libsteer-dpi.a
 build:
@@ -27,8 +28,8 @@ watch-netns-test: live
 	python3 tests/watch_netns.py
 wan-event-test: live
 	python3 tests/wan_event_netns.py
-build/test-probe: src/probe.c src/h3.c src/quic_wire.c src/udp.c src/table.c src/pkt.c tests/test_probe.c $(wildcard src/*.h vendor/zapret2/*.h vendor/rfc/*.h) | build
-	$(CC) $(CPPFLAGS) $(CFLAGS) src/probe.c src/h3.c src/quic_wire.c src/udp.c src/table.c src/pkt.c tests/test_probe.c $(LDFLAGS) $(TLS_FLAGS) -o $@
+build/test-probe: $(PROBE_SRC) tests/test_probe.c $(wildcard src/*.h vendor/zapret2/*.h vendor/rfc/*.h) | build
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(PROBE_SRC) tests/test_probe.c $(LDFLAGS) $(TLS_FLAGS) -o $@
 probe-test: build/test-probe
 	./build/test-probe
 build/libsteer-dpi.a: $(patsubst src/%.c,build/%.o,$(CORE)) build/tcp_options.o
@@ -37,16 +38,22 @@ build/test-core: $(LIBSRC) tests/test_core.c $(wildcard src/*.h vendor/zapret2/*
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(LIBSRC) tests/test_core.c $(LDFLAGS) -o $@
 build/test-native: $(LIBSRC) tests/test_native.c $(wildcard src/*.h vendor/zapret2/*.h vendor/rfc/*.h) | build
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(LIBSRC) tests/test_native.c $(LDFLAGS) -o $@
-test: build/test-core build/test-native build/test-path build/steer-dpi-replay
+test: build/test-core build/test-native build/test-path build/test-probe build/test-panel build/steer-dpi-replay
 	./build/test-core
 	./build/test-native
 	./build/test-path
+	./build/test-probe
+	./build/test-panel
 	./build/steer-dpi-replay < tests/tls-silent.replay
 sanitize: | build
 	$(CC) $(CPPFLAGS) -O1 -g -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined $(LIBSRC) tests/test_core.c -o build/test-sanitize
 	./build/test-sanitize
 	$(CC) $(CPPFLAGS) -O1 -g -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined $(LIBSRC) tests/test_native.c -o build/test-native-sanitize
 	./build/test-native-sanitize
+	$(CC) $(CPPFLAGS) -O1 -g -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined $(PROBE_SRC) tests/test_probe.c $(TLS_FLAGS) -o build/test-probe-sanitize
+	./build/test-probe-sanitize
+	$(CC) $(CPPFLAGS) -O1 -g -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined $(LIBSRC) $(QUIC_CRYPTO) src/probe.c tests/test_panel.c $(TLS_FLAGS) -o build/test-panel-sanitize
+	./build/test-panel-sanitize
 clean:
 	rm -rf build
 
@@ -55,10 +62,10 @@ build/test-quic: $(LIBSRC) $(QUIC_CRYPTO) tests/test_quic.c $(wildcard src/*.h v
 quic-test: build/test-quic
 	./build/test-quic
 
-build/recheck-quic-probe: src/probe.c src/h3.c src/quic_wire.c src/udp.c src/table.c src/pkt.c tools/quic_probe.c $(wildcard src/*.h vendor/rfc/*.h) | build
-	$(CC) $(CPPFLAGS) $(CFLAGS) src/probe.c src/h3.c src/quic_wire.c src/udp.c src/table.c src/pkt.c tools/quic_probe.c $(TLS_FLAGS) -o $@
+build/recheck-quic-probe: $(PROBE_SRC) tools/quic_probe.c $(wildcard src/*.h vendor/rfc/*.h) | build
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(PROBE_SRC) tools/quic_probe.c $(TLS_FLAGS) -o $@
 
-build/test-udp: $(LIBSRC) tests/test_udp.c $(wildcard src/*.h) | build
+build/test-udp: $(LIBSRC) tests/test_udp.c $(wildcard src/*.h vendor/zapret2/*.h) | build
 	$(CC) $(CPPFLAGS) $(CFLAGS) -D_POSIX_C_SOURCE=200809L $(LIBSRC) tests/test_udp.c $(LDFLAGS) -o $@
 udp-test: build/test-udp
 	./build/test-udp

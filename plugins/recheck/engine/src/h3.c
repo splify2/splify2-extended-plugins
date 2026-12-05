@@ -320,7 +320,7 @@ static int literal(uint8_t *b, size_t cap, size_t *off, unsigned index, const ch
     *off += len;
     return 0;
 }
-size_t dpi_h3_request(const char *host, uint16_t port, uint8_t *out, size_t cap) {
+size_t dpi_h3_request(const char *host, uint16_t port, const char *path, uint8_t *out, size_t cap) {
     char authority[272];
     size_t hostlen = strlen(host);
     if (!hostlen || hostlen > 253)
@@ -333,8 +333,14 @@ size_t dpi_h3_request(const char *host, uint16_t port, uint8_t *out, size_t cap)
         snprintf(authority, sizeof(authority), "%s", host);
     else
         snprintf(authority, sizeof(authority), "%s:%u", host, port);
-    uint8_t block[768] = {0, 0, 0xd1, 0xd7, 0xc1};
-    size_t bytes = 5;
+    uint8_t block[768] = {0, 0, 0xd1, 0xd7};
+    size_t bytes = 4;
+    if (!path || *path != '/' || strlen(path) > 255 || strpbrk(path, "?#"))
+        return 0;
+    for (const unsigned char *c = (const unsigned char *)path; *c; ++c)
+        if (*c <= 32 || *c >= 127) return 0;
+    if (!strcmp(path, "/")) block[bytes++] = 0xc1;
+    else if (literal(block, sizeof(block), &bytes, 1, path)) return 0;
     if (literal(block, sizeof(block), &bytes, 0, authority) ||
         literal(block, sizeof(block), &bytes, 55, "bytes=0-65535") ||
         literal(block, sizeof(block), &bytes, 31, "identity") || cap < 2)

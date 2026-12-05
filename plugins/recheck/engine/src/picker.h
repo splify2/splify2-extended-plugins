@@ -33,7 +33,18 @@ struct dpi_target {
     uint32_t path_epoch; /* interface/provider/VPN change invalidates prior */
     char host[254]; /* exact SNI or Host, no eTLD+1 inheritance */
 };
+/* Цифры стабильны: часть формата DPI9 и события probe-evidence. */
+enum dpi_reason { DPI_R_NONE, DPI_R_HANDSHAKE_ONLY, DPI_R_UNSUITABLE, DPI_R_HTTP_STATUS,
+    DPI_R_SHORT_BODY, DPI_R_UNMODIFIED, DPI_R_CERTIFICATE, DPI_R_TIMEOUT, DPI_R_TRANSPORT,
+    DPI_R_APPLICATION, DPI_R_DIRECT_BODY, DPI_R_CONFIRMED, DPI_R_CONTROL_UNAVAILABLE };
+struct dpi_evidence {
+    enum dpi_reason reason;
+    uint32_t recipe;
+    unsigned status;
+    uint64_t bytes, until_ms;
+};
 struct dpi_cache_entry {
+    struct dpi_evidence evidence;
     struct dpi_cache_entry *next, *host_next; /* цепочки корзины и индекса по имени; владеет picker */
     struct dpi_lru_node lru; /* давность использования, для вытеснения при пределе */
     uint64_t last_used_ms; /* RAM: последнее использование по часам picker; 0 — часы не шли */
@@ -95,6 +106,8 @@ struct dpi_picker {
 };
 enum dpi_probe_failure { DPI_PROBE_FAILURE_NONE, DPI_PROBE_FAILURE_TIMEOUT, DPI_PROBE_FAILURE_TRANSPORT, DPI_PROBE_FAILURE_CERTIFICATE, DPI_PROBE_FAILURE_APPLICATION };
 struct dpi_probe_result {
+    bool handshake_only;
+    unsigned status;
     bool progress_only; /* CA/valid HTTP body progress, never selection proof. */
     enum dpi_probe_failure failure;
     bool modification_applied; /* actual packet backend ran, not a mere configured candidate */

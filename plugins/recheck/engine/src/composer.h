@@ -12,11 +12,29 @@ enum dpi_mod_kind { DPI_MOD_SPLIT, DPI_MOD_DISORDER, DPI_MOD_FAKE_TLS,
                     DPI_MOD_QUIC_SPLIT, DPI_MOD_QUIC_DISORDER, DPI_MOD_FAKE_STUN, DPI_MOD_KINDS };
 enum dpi_fooling { DPI_FOOL_NONE=0, DPI_FOOL_MD5=1, DPI_FOOL_BADSEQ=2,
                    DPI_FOOL_BADSUM=4, DPI_FOOL_TS=8, DPI_FOOL_TTL4=16, DPI_FOOL_TTL6=32, DPI_FOOL_TTL8=64 };
+/* Коды параметра зависят от kind. Они входят в сигнатуру и снимок состояния:
+ * уже назначенный код нельзя переиспользовать для других маркеров/байтов. */
+enum dpi_tcp_shape {
+    DPI_POS_MIDSLD=0, DPI_POS_SNIEXT=1, DPI_POS_STUN_1=2,
+    DPI_POS_SNIEXT_OV1=3, DPI_POS_GOOGLE_1=4, DPI_POS_ENDHOST=5, DPI_POS_GOOGLE_2=6,
+    DPI_HOST_GOOGLE_TS=2
+};
+enum dpi_udp_shape {
+    DPI_UDP_FRESH=0, /* Google QUIC: запечатать заново с новым CID; STUN: новый TID */
+    DPI_UDP_RAW_DEFAULT620=1, DPI_UDP_RAW_DBANK=2, DPI_UDP_RAW_STUN=3
+};
+#define DPI_RECIPE_POSITION_MAX 6
+#define DPI_RECIPE_REPEATS_MAX 6
+enum dpi_step2_recipe {
+    DPI_YV08=18, DPI_YV_SNIEXT_OV1=19, DPI_YV_GOOGLE_681=20, DPI_YV_ENDHOST=21,
+    DPI_DISCORD_GOOGLE_652=22, DPI_YV_DEFAULT620=107, DPI_DISCORD_STUN6=206, DPI_DISCORD_DBANK6=207
+};
 struct dpi_modification {
     enum dpi_mod_kind kind;
     uint16_t repeats;
     uint8_t fooling;
-    uint8_t position; /* split: 0=1,midsld, 1=1,sniext+1, 2=1/STUN; fake: 0=clone, 1=pinned seed; hostfake: 0=example.org, 1=ozon.ru */
+    uint8_t position; /* split/disorder: dpi_tcp_shape; fake TLS: 0=копия, 1=IANA;
+                       * hostfake: 0=example.org, 1=ozon.ru, 2=google.com/TS; UDP: dpi_udp_shape */
     uint16_t overlap; /* 0..1024 stale bytes, trimmed by receiver TCP */
 };
 struct dpi_recipe {
@@ -54,6 +72,13 @@ void dpi_compose_rank(const struct dpi_mod_history *,uint8_t stage,uint8_t capab
 unsigned dpi_compose(uint8_t proto, const struct dpi_mod_history *history,
                      struct dpi_recipe out[DPI_MAX_CANDIDATES]);
 unsigned dpi_compose_udp(uint8_t variant,const struct dpi_mod_history *,struct dpi_recipe out[DPI_MAX_CANDIDATES]);
+struct dpi_target;
+unsigned dpi_compose_target(const struct dpi_target *,const struct dpi_mod_history *,uint8_t stage,uint8_t caps,
+                            struct dpi_recipe out[DPI_MAX_CANDIDATES]);
+bool dpi_recipe_target_allowed(const struct dpi_recipe *,const struct dpi_target *);
+bool dpi_recipe_extended(const struct dpi_recipe *);
+bool dpi_target_googlevideo(const struct dpi_target *);
+bool dpi_discord_udp_port(uint16_t port,bool dbank);
 /* Episode-local failed recipe IDs (bits 1..4), after applied transport trials.
  * Replace only unstarted candidates; retain IDs of existing persisted recipes.
  * A failed parent does not rule out a useful interaction with another parent. */

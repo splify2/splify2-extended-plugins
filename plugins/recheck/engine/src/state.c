@@ -41,13 +41,17 @@ struct writer { FILE *f;const struct dpi_picker *p;uint64_t mono,wall; };
 static void entry_write(void *ctx,const struct dpi_cache_entry *c) {
     struct writer *w=ctx;FILE *f=w->f;const struct dpi_picker *p=w->p;uint64_t mono=w->mono,wall=w->wall;
     if(!c->used||(c->winner.id&&!dpi_backend_supported(&c->winner,c->target.proto))||(!host_valid(c->target.host)&&!(c->target.proto==17&&c->target.variant>=3&&!c->target.host[0])))return;
-    if(dpi_pick_folded(p,c,mono))return;
+    struct dpi_evidence ev=c->evidence;
+    uint64_t evidence_expiry=0;
+    if(!expiry_write(ev.until_ms,mono,wall,DPI_TLS_LEARNED_MS,&evidence_expiry)||!evidence_expiry)
+        ev=(struct dpi_evidence){0};
+    if(!ev.reason&&dpi_pick_folded(p,c,mono))return;
     unsigned outcomes=0;for(unsigned j=0;j<DPI_OUTCOMES;++j)outcomes+=c->history.outcomes[j].signature!=0;
-    if(!c->winner.id&&(!outcomes||c->winner.count||c->confirmed||c->expires_ms>mono))return;
+    if(!c->winner.id&&((!outcomes&&!ev.reason)||c->winner.count||c->confirmed||c->expires_ms>mono))return;
     uint64_t expiry,learned,until=c->learned_until_ms>c->expires_ms?c->learned_until_ms:c->expires_ms;
     if(!c->winner.id&&c->cooldown_ms>until)until=c->cooldown_ms;
     if(!expiry_write(c->expires_ms,mono,wall,1800000,&expiry)||
-       !expiry_write(until,mono,wall,c->target.variant>=3?DPI_UDP_LEARNED_MS:c->confirmed?DPI_LEARNED_MS:DPI_TLS_LEARNED_MS,&learned)||(!expiry&&!learned))return;
+       !expiry_write(until,mono,wall,c->target.variant>=3?DPI_UDP_LEARNED_MS:c->confirmed?DPI_LEARNED_MS:DPI_TLS_LEARNED_MS,&learned)||(!expiry&&!learned&&!ev.reason))return;
     char ip[INET6_ADDRSTRLEN];if(!inet_ntop(c->target.family==4?AF_INET:AF_INET6,c->target.address,ip,sizeof(ip)))return;
     fprintf(f,"E %" PRIu64 " %u %u %u %u %u %u %s %s",expiry,c->confirmed,c->target.family,c->target.proto,c->target.port,c->target.path_epoch,c->target.variant,ip,c->target.host[0]?c->target.host:"-");
     recipe_write(f,&c->winner);
@@ -63,7 +67,7 @@ static void entry_write(void *ctx,const struct dpi_cache_entry *c) {
     fprintf(f," %u %u",c->family_denied?1u:0u,groups); /* флаги записи (1 — семья отвергнута для имени) и итоги по семействам модификаций: семейство стадия успехи пробы */
     for(unsigned st=DPI_STAGE_HANDSHAKE;st<=DPI_STAGE_UDP;++st)for(unsigned g=1;g<DPI_GROUPS;++g)
         if(c->history.group_tries[st][g])fprintf(f," %u %u %u %u",g,st,c->history.group_ok[st][g],c->history.group_tries[st][g]);
-    fputc('\n',f);
+    fprintf(f," %u %u %u %" PRIu64 " %" PRIu64 "\n",ev.reason,ev.recipe,ev.status,ev.bytes,evidence_expiry);
 }
 static void family_write(void *ctx,const struct dpi_family_prior *x) {
     struct writer *w=ctx;FILE *f=w->f;uint64_t expiry;
@@ -99,7 +103,7 @@ int dpi_state_save(const char *path,const struct dpi_picker *p,uint64_t mono,uin
     FILE *f=fdopen(fd,"w");if(!f){close(fd);unlink(temp);free(temp);return -1;}
     static char buffer[1<<16]; /* записи пишутся потоком, размер файла не ограничен */
     setvbuf(f,buffer,_IOFBF,sizeof(buffer));
-    fprintf(f,"DPI8 %" PRIu64 "\n",wall);
+    fprintf(f,"DPI9 %" PRIu64 "\n",wall);
     struct writer w={f,p,mono,wall};
     dpi_pick_each(p,entry_write,&w);
     dpi_pick_family_each(p,family_write,&w);
@@ -127,12 +131,13 @@ struct layout {
     bool variant;    /* v5: вариант цели, UDP */
     bool learned;    /* v6: срок знания и запасной рецепт; строки F */
     bool outcomes;   /* v7: исходы по рецептам, запись без победителя */
+    bool evidence;   /* v9: последний исход отдельно от аренды и истории */
     bool groups;     /* v8: флаги записи и группы модификаций */
 };
 static struct layout layout_for(unsigned version) {
     return (struct layout){
         .history_kinds=version<3?DPI_MOD_IPFRAG:version<4?DPI_MOD_QUIC_SPLIT:version<5?DPI_MOD_FAKE_STUN:DPI_MOD_KINDS,
-        .tagged=version>=8,.overlap=version>=2,.variant=version>=5,.learned=version>=6,.outcomes=version>=7,.groups=version>=8};
+        .tagged=version>=8,.overlap=version>=2,.variant=version>=5,.learned=version>=6,.outcomes=version>=7,.groups=version>=8,.evidence=version>=9};
 }
 static bool recipe_read(struct cursor *c,const struct layout *l,uint8_t proto,bool optional,struct dpi_recipe *r) {
     uint64_t n;
@@ -144,11 +149,13 @@ static bool recipe_read(struct cursor *c,const struct layout *l,uint8_t proto,bo
     for(unsigned j=0;j<r->count;++j){struct dpi_modification *m=&r->mods[j];
         if(!integer(c,DPI_MOD_KINDS-1,&n))return false;
         m->kind=(enum dpi_mod_kind)n;
-        if(!integer(c,4,&n))return false;
+        /* Размер раскладки DPI9 не меняется. Допустимые пары кода и числа
+         * повторов проверяет dpi_backend_supported после разбора. */
+        if(!integer(c,DPI_RECIPE_REPEATS_MAX,&n))return false;
         m->repeats=(uint16_t)n;
         if(!integer(c,127,&n))return false;
         m->fooling=(uint8_t)n;
-        if(!integer(c,2,&n))return false;
+        if(!integer(c,DPI_RECIPE_POSITION_MAX,&n))return false;
         m->position=(uint8_t)n;
         if(l->overlap){if(!integer(c,1024,&n))return false;
         m->overlap=(uint16_t)n;}
@@ -212,30 +219,14 @@ static bool entry_read(struct cursor *cur,const struct layout *l,uint32_t epoch,
     if(!ip||!host||(!host_valid(host)&&!(c->target.variant>=3&&!strcmp(host,"-")))||inet_pton(c->target.family==4?AF_INET:AF_INET6,ip,c->target.address)!=1)return false;
     if(c->target.variant<3)strcpy(c->target.host,host);
     else if(strcmp(host,"-"))return false;
-    if(!integer(cur,UINT32_MAX,&n)||(!n&&!l->outcomes))return false;
-    c->winner.id=(uint32_t)n;
-    if(!integer(cur,DPI_MAX_MODS,&n)||(!n&&!l->outcomes))return false;
-    c->winner.count=(uint8_t)n;
-    if((!c->winner.id)!=(!c->winner.count))return false;
-    for(unsigned j=0;j<c->winner.count;++j){struct dpi_modification *m=&c->winner.mods[j];
-        if(!integer(cur,DPI_MOD_KINDS-1,&n))return false;
-        m->kind=(enum dpi_mod_kind)n;
-        if(!integer(cur,4,&n))return false;
-        m->repeats=(uint16_t)n;
-        if(!integer(cur,127,&n))return false;
-        m->fooling=(uint8_t)n;
-        if(!integer(cur,2,&n))return false;
-        m->position=(uint8_t)n;
-        if(l->overlap){if(!integer(cur,1024,&n))return false;
-        m->overlap=(uint16_t)n;}
-    }
+    if(!recipe_read(cur,l,c->target.proto,l->outcomes,&c->winner)||
+       !dpi_recipe_target_allowed(&c->winner,&c->target))return false;
     for(unsigned j=0;j<l->history_kinds;++j){
         if(!integer(cur,65535,&n))return false;
         c->history.successes[j]=(uint16_t)n;
         if(!integer(cur,65535,&n)||n<c->history.successes[j])return false;
         c->history.trials[j]=(uint16_t)n;
     }
-    if(c->winner.id&&!dpi_backend_supported(&c->winner,c->target.proto))return false;
     uint64_t keep=c->target.variant>=3?DPI_UDP_LEARNED_MS:c->confirmed?DPI_LEARNED_MS:DPI_TLS_LEARNED_MS;
     if(l->learned){
         if(!integer(cur,UINT64_MAX,&n)||!expiry_read(n,saved,wall,mono,keep,skew,&c->learned_until_ms)||
@@ -247,8 +238,9 @@ static bool entry_read(struct cursor *cur,const struct layout *l,uint32_t epoch,
         uint64_t delta=keep-old_lease;
         if(!expiry||expiry>UINT64_MAX-delta||!expiry_read(expiry+delta,saved,wall,mono,keep,skew,&c->learned_until_ms))return false;
     }
+    uint64_t count=0;
     if(l->outcomes){
-        uint64_t count;if(!integer(cur,DPI_OUTCOMES,&count))return false;
+        if(!integer(cur,DPI_OUTCOMES,&count))return false;
         for(unsigned j=0;j<count;++j){struct dpi_outcome *o=&c->history.outcomes[j];
             if(!integer(cur,UINT64_MAX,&o->signature)||!o->signature)return false;
             if(!integer(cur,65535,&n))return false;
@@ -261,7 +253,7 @@ static bool entry_read(struct cursor *cur,const struct layout *l,uint32_t epoch,
             o->capabilities=(uint8_t)n;
             for(unsigned k=0;k<j;++k)if(c->history.outcomes[k].signature==o->signature&&c->history.outcomes[k].stage==o->stage&&c->history.outcomes[k].capabilities==o->capabilities)return false;
         }
-        if(!c->winner.id&&(c->confirmed||c->expires_ms>mono||c->backup.id||!count))return false;
+        if(!c->winner.id&&(c->confirmed||c->expires_ms>mono||c->backup.id))return false;
     }
     if(l->groups){
         uint64_t flags;if(!integer(cur,UINT64_MAX,&flags))return false;
@@ -272,7 +264,21 @@ static bool entry_read(struct cursor *cur,const struct layout *l,uint32_t epoch,
             if(g&&g<DPI_GROUPS&&stage>=DPI_STAGE_HANDSHAKE&&stage<=DPI_STAGE_UDP){c->history.group_ok[stage][g]=(uint16_t)ok;c->history.group_tries[stage][g]=(uint16_t)tries;} /* семейство из будущей версии пропускается */
         }
     }
-    if(cur->i!=cur->n||(c->expires_ms<=mono&&c->learned_until_ms<=mono))return false;
+    if(l->evidence){
+        struct dpi_evidence *e=&c->evidence;
+        if(!integer(cur,DPI_R_CONTROL_UNAVAILABLE,&n))return false;
+        e->reason=(enum dpi_reason)n;
+        if(!integer(cur,UINT32_MAX,&n))return false;
+        e->recipe=(uint32_t)n;
+        if(!integer(cur,599,&n)||(n&&n<200))return false;
+        e->status=(unsigned)n;
+        if(!integer(cur,UINT64_MAX,&e->bytes)||!integer(cur,UINT64_MAX,&n)||
+           (!e->reason&&(n||e->recipe||e->status||e->bytes))||(e->reason&&!n)||
+           !expiry_read(n,saved,wall,mono,DPI_TLS_LEARNED_MS,skew,&e->until_ms))return false;
+        if(e->until_ms<=mono)*e=(struct dpi_evidence){0};
+    }
+    if(!c->winner.id&&!count&&!c->evidence.reason)return false;
+    if(cur->i!=cur->n||(c->expires_ms<=mono&&c->learned_until_ms<=mono&&!c->evidence.reason))return false;
     if(c->expires_ms>mono&&!c->confirmed&&c->expires_ms-mono>DPI_PROVISIONAL_MS)return false;
     return true;
 }
@@ -296,7 +302,7 @@ int dpi_state_load(const char *path,struct dpi_picker *p,uint32_t epoch,uint64_t
     char *tokens[8];struct cursor head={tokens,0,0};char *save;
     for(char *w=strtok_r(data," ",&save);w&&head.n<8;w=strtok_r(NULL," ",&save))tokens[head.n++]=w;
     uint64_t saved;
-    if(head.n!=2||strlen(tokens[0])!=4||memcmp(tokens[0],"DPI",3)||tokens[0][3]<'1'||tokens[0][3]>'8'||!integer(&(struct cursor){tokens+1,2,0},UINT64_MAX,&saved)){
+    if(head.n!=2||strlen(tokens[0])!=4||memcmp(tokens[0],"DPI",3)||tokens[0][3]<'1'||tokens[0][3]>'9'||!integer(&(struct cursor){tokens+1,2,0},UINT64_MAX,&saved)){
         free(data);errno=EINVAL;return -1;}
     unsigned version=(unsigned)(tokens[0][3]-'0');struct layout layout=layout_for(version);bool skew=saved>wall;
     char **fields=NULL;size_t capacity=0;

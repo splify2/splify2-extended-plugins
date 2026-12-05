@@ -2,6 +2,8 @@
 #include "backend.h"
 #include "../vendor/zapret2/tls_seed.h"
 #include "../vendor/zapret2/stun_seed.h"
+#include "../vendor/zapret2/google_tls_seed.h"
+#include "../vendor/zapret2/dbank_seed.h"
 #include "udp.h"
 #include <sys/random.h>
 #include <arpa/inet.h>
@@ -105,14 +107,17 @@ static int reconstruct(struct dpi_generated *g,const uint8_t *b,const struct pkt
     else put16(g->data+4,(uint16_t)(g->length-40));
     return dpi_packet_checksums(g->data,g->length);
 }
-static int original_piece(struct dpi_generated *g,const uint8_t *b,const struct pkt *p,size_t offset,size_t bytes,unsigned overlap,bool stun) {
+static int original_piece(struct dpi_generated *g,const uint8_t *b,const struct pkt *p,size_t offset,size_t bytes,unsigned overlap,unsigned position) {
     if(reconstruct(g,b,p,offset,bytes,0,0))return -1;
     if(overlap&&offset==0){
         size_t prefix=(size_t)(p->pl-b),l4=p->family==4?(b[0]&15u)*4:40;
         if(p->family==6){uint8_t next=b[6];while(next!=6){size_t step=next==51?((size_t)b[l4+1]+2)*4:((size_t)b[l4+1]+1)*8;next=b[l4];l4+=step;}}
         if(overlap>1024||overlap>DPI_BACKEND_PACKET-g->length)return -1;
         memmove(g->data+prefix+overlap,g->data+prefix,g->length-prefix);
-        for(unsigned k=0;k<overlap;++k)g->data[prefix+k]=stun?dpi_stun_seed[k%sizeof(dpi_stun_seed)]:0;
+        const uint8_t *pat=NULL;size_t len=0;
+        if(position==DPI_POS_STUN_1){pat=dpi_stun_seed;len=sizeof(dpi_stun_seed);}
+        else if(position==DPI_POS_GOOGLE_1||position==DPI_POS_GOOGLE_2){pat=dpi_google_tls_seed;len=sizeof(dpi_google_tls_seed);}
+        for(unsigned k=0;k<overlap;++k)g->data[prefix+k]=pat?pat[k%len]:0;
         g->length+=overlap;put32(g->data+l4+4,p->seq-overlap);
         if(p->family==4)put16(g->data+2,(uint16_t)g->length);else put16(g->data+4,(uint16_t)(g->length-40));
         return dpi_packet_checksums(g->data,g->length);
@@ -131,12 +136,13 @@ int dpi_backend_cut(const uint8_t *b,size_t n,const struct dpi_recipe *r,size_t 
     batch->count=0;batch->drop_original=false;struct pkt p;
     if(pkt_parse(b,n,&p)||p.proto!=6||n>DPI_BACKEND_PACKET||
        (p.tcp_flags&(PKT_F_SYN|PKT_F_FIN|PKT_F_RST|0x20)))return 0;
-    if(r->count!=1||(r->mods[0].kind!=DPI_MOD_SPLIT&&r->mods[0].kind!=DPI_MOD_DISORDER)||!dpi_backend_client_supported(r,&p))return 0;
+    if(r->count!=1||(r->mods[0].kind!=DPI_MOD_SPLIT&&r->mods[0].kind!=DPI_MOD_DISORDER)||
+       dpi_recipe_extended(r)||!dpi_backend_client_supported(r,&p))return 0;
     if(r->mods[0].position)cut=extension_cut;
     if(r->mods[0].position==2||!cut||cut>=p.pl_len)return 0;
     size_t offsets[2]={0,cut},sizes[2]={cut,p.pl_len-cut};
     for(unsigned j=0;j<2;++j){unsigned k=r->mods[0].kind==DPI_MOD_DISORDER?1-j:j;
-        if(original_piece(&batch->packets[j],b,&p,offsets[k],sizes[k],r->mods[0].overlap,r->mods[0].position==2))return 0;}
+        if(original_piece(&batch->packets[j],b,&p,offsets[k],sizes[k],r->mods[0].overlap,r->mods[0].position))return 0;}
     batch->count=2;batch->drop_original=true;return 1;
 }
 static int append_original(struct dpi_batch *batch,const uint8_t *b,const struct pkt *p,size_t off,size_t bytes) {
@@ -152,6 +158,17 @@ int dpi_backend_tail(const uint8_t *b,size_t n,size_t offset,struct dpi_batch *b
     batch->count=0;batch->drop_original=false;struct pkt p;
     if(pkt_parse(b,n,&p)||p.proto!=6||offset>=p.pl_len)return 0;
     return append_original(batch,b,&p,offset,p.pl_len-offset)?-1:1;
+}
+/* Шаблон genhost в zapret2: хвост шаблона либо буквенно-цифровая метка перед ним. */
+static int google_host(uint8_t *out,size_t len) {
+    static const char suffix[]=".google.com",alphabet[]="abcdefghijklmnopqrstuvwxyz0123456789";
+    size_t tail=sizeof(suffix)-1;
+    if(len<=tail){memcpy(out,suffix+tail-len,len);return 0;}
+    size_t label=len-tail;
+    if(getrandom(out,label,GRND_NONBLOCK)!=(ssize_t)label)return -1;
+    for(size_t i=0;i<label;++i)out[i]=(uint8_t)alphabet[out[i]%(i?36:26)];
+    memcpy(out+label,suffix,tail);
+    return 0;
 }
 static int hostfake(const uint8_t *b,const struct pkt *p,const struct dpi_recipe *r,size_t host,size_t len,struct dpi_batch *batch) {
     size_t prefix=(size_t)(p->pl-b),l4=p->family==4?(b[0]&15u)*4:40;
@@ -175,17 +192,18 @@ static int hostfake(const uint8_t *b,const struct pkt *p,const struct dpi_recipe
         }
         if(m->fooling&DPI_FOOL_TS){uint8_t *option=dpi_zapret_tcp_find_option((struct tcphdr *)(g->data+l4),8);
             if(!option||option[1]!=10)return 0;
-            uint32_t ts=(uint32_t)option[2]<<24|(uint32_t)option[3]<<16|(uint32_t)option[4]<<8|option[5];put32(option+2,ts-10000);
+            uint32_t ts=(uint32_t)option[2]<<24|(uint32_t)option[3]<<16|(uint32_t)option[4]<<8|option[5];
+            put32(option+2,ts-(m->position==DPI_HOST_GOOGLE_TS?600000u:10000u));
         }
-        if(m->position&&len>=8){uint8_t *name=g->data+prefix+extra;memset(name,'a',len);memcpy(name+len-7,"ozon.ru",7);if(len>8)name[len-8]='.';for(size_t k=63;k+8<len;k+=64)name[k]='.';}
+        if(m->position==DPI_HOST_GOOGLE_TS){if(google_host(g->data+prefix+extra,len))return -1;}
+        else if(m->position&&len>=8){uint8_t *name=g->data+prefix+extra;memset(name,'a',len);memcpy(name+len-7,"ozon.ru",7);if(len>8)name[len-8]='.';for(size_t k=63;k+8<len;k+=64)name[k]='.';}
         else fake_host(g->data+prefix+extra,len);
         if(dpi_packet_checksums(g->data,g->length))return -1;
         if(m->fooling&DPI_FOOL_BADSUM)g->data[l4+16]^=0x80;
         ++batch->count;
     }
     if(append_original(batch,b,p,host,len))return -1;
-    /* Repeat the same rejected SNI segment after the real host, before suffix.
-     * Both positions are required by the upstream hostfakesplit sequence. */
+    /* Повторяем тот же ложный сегмент после настоящего имени, перед остатком. */
     for(unsigned i=0;i<m->repeats;++i){
         if(batch->count==DPI_BACKEND_BATCH)return -1;
         batch->packets[batch->count++]=batch->packets[fake_start+i];
@@ -193,9 +211,37 @@ static int hostfake(const uint8_t *b,const struct pkt *p,const struct dpi_recipe
     if(append_original(batch,b,p,host+len,p->pl_len-host-len))return -1;
     batch->drop_original=true;return 1;
 }
-static int stun_fake(const uint8_t *b,size_t n,const struct dpi_recipe *r,struct dpi_batch *batch) {
-    struct pkt p;if(pkt_parse(b,n,&p)||p.proto!=17||r->count!=1||r->mods[0].kind!=DPI_MOD_FAKE_STUN||!dpi_backend_supported(r,17))return 0;
+int dpi_udp_raw_repeat(const uint8_t *b,const struct pkt *p,const uint8_t *body,size_t n,unsigned repeats,struct dpi_batch *batch) {
+    size_t prefix=(size_t)(p->pl-b);
+    if(!repeats||batch->count>DPI_BACKEND_BATCH||repeats>DPI_BACKEND_BATCH-batch->count||prefix<8||
+       prefix>DPI_BACKEND_PACKET||n>DPI_BACKEND_PACKET-prefix)return -1;
+    unsigned first=batch->count;
+    struct dpi_generated *g=&batch->packets[first];
+    g->length=prefix+n;memcpy(g->data,b,prefix);memcpy(g->data+prefix,body,n);
+    put16(g->data+prefix-4,(uint16_t)(8+n));
+    if(p->family==4)put16(g->data+2,(uint16_t)g->length);else put16(g->data+4,(uint16_t)(g->length-40));
+    if(dpi_packet_checksums(g->data,g->length))return -1;
+    for(unsigned i=1;i<repeats;++i){
+        struct dpi_generated *copy=&batch->packets[first+i];
+        copy->length=g->length;memcpy(copy->data,g->data,g->length);
+    }
+    batch->count+=repeats;
+    return 1;
+}
+static int discovery_fake(const uint8_t *b,size_t n,const struct dpi_recipe *r,struct dpi_batch *batch) {
+    struct pkt p;if(pkt_parse(b,n,&p)||p.proto!=17||!dpi_backend_supported(r,17))return 0;
     struct dpi_udp_message message;if(dpi_udp_message(p.pl,p.pl_len,&message)!=1||!message.request)return 0;
+    const struct dpi_modification *m=r->mods;
+    if(m->position==DPI_UDP_RAW_DBANK){
+        if(message.kind!=DPI_UDP_DISCOVERY||!dpi_discord_udp_port(p.dport,true))return 0;
+        return dpi_udp_raw_repeat(b,&p,dpi_dbank_seed,sizeof(dpi_dbank_seed),m->repeats,batch);
+    }
+    if(m->position==DPI_UDP_RAW_STUN){
+        if(!dpi_discord_udp_port(p.dport,false))return 0;
+        /* Не засчитывать ответ на raw fake как ответ на настоящий запрос. */
+        if(message.kind==DPI_UDP_STUN&&!memcmp(message.transaction,dpi_stun_seed+8,12))return 0;
+        return dpi_udp_raw_repeat(b,&p,dpi_stun_seed,sizeof(dpi_stun_seed),m->repeats,batch);
+    }
     size_t prefix=(size_t)(p.pl-b);if(prefix<8||sizeof(dpi_stun_seed)>DPI_BACKEND_PACKET-prefix)return 0;
     for(unsigned i=0;i<r->mods[0].repeats;++i){struct dpi_generated *g=&batch->packets[batch->count];
         g->length=prefix+sizeof(dpi_stun_seed);memcpy(g->data,b,prefix);memcpy(g->data+prefix,dpi_stun_seed,sizeof(dpi_stun_seed));
@@ -211,7 +257,8 @@ static int stun_fake(const uint8_t *b,size_t n,const struct dpi_recipe *r,struct
 }
 int dpi_backend_build(const uint8_t *b,size_t n,const struct dpi_recipe *r,struct dpi_batch *batch) {
     batch->count=0;batch->drop_original=false;
-    if(r->count==1&&r->mods[0].kind==DPI_MOD_FAKE_STUN)return stun_fake(b,n,r,batch);
+    if(r->count==1&&(r->mods[0].kind==DPI_MOD_FAKE_STUN||
+       (r->mods[0].kind==DPI_MOD_FAKE_QUIC&&r->mods[0].position==DPI_UDP_RAW_DBANK)))return discovery_fake(b,n,r,batch);
     struct pkt p;if(pkt_parse(b,n,&p)||p.proto!=6||p.kind!=PL_TLS_CH||!p.pl_len)return 0;
     if(!dpi_backend_supported(r,p.proto))return -1;
     if(!dpi_backend_client_supported(r,&p))return 0;
@@ -230,6 +277,7 @@ int dpi_backend_build(const uint8_t *b,size_t n,const struct dpi_recipe *r,struc
         }
         batch->drop_original=true;return 1;
     }
+    if(dpi_recipe_extended(r)&&(p.pl_len<5||5u+be16(p.pl+3)>p.pl_len))return 0;
     size_t host,len,extension;if(pkt_tls_sni_span(&p,&host,&len,&extension)||!len)return 0;
     if(r->count==1&&r->mods[0].kind==DPI_MOD_HOSTFAKE)return hostfake(b,&p,r,host,len,batch);
     size_t prefix=(size_t)(p.pl-b),l4=p.family==4?(size_t)(b[0]&15)*4:40;
@@ -290,21 +338,32 @@ int dpi_backend_build(const uint8_t *b,size_t n,const struct dpi_recipe *r,struc
             struct dpi_recipe one={.id=r->id,.count=1,.mods={*m}};
             int result=hostfake(b,&p,&one,host,len,batch);if(result<=0)return result;
         } else {
-            /* SLD midpoint marker, calculated from the captured hostname. */
+            /* Маркеры считаются от начала полного ClientHello. */
             size_t end=host+len,start=host,last_dot=end;
             for(size_t k=host;k<end;++k)if(p.pl[k]=='.')last_dot=k;
             if(last_dot<end){start=host;for(size_t k=host;k<last_dot;++k)if(p.pl[k]=='.')start=k+1;end=last_dot;}
-            size_t cut=m->position==2?1:m->position?extension+1:start+(end-start)/2;
+            size_t mid=start+(end-start)/2;
+            size_t cut;
+            switch(m->position){
+            case DPI_POS_STUN_1:case DPI_POS_GOOGLE_1:cut=1;break;
+            case DPI_POS_GOOGLE_2:cut=2;break;
+            case DPI_POS_SNIEXT:case DPI_POS_SNIEXT_OV1:cut=extension+1;break;
+            default:cut=mid;break;
+            }
             if(!cut||cut>=p.pl_len)return 0;
-            unsigned parts=cut>1?3:2;if(batch->count+parts>DPI_BACKEND_BATCH)return -1;
-            size_t offsets[3]={0,1,cut},sizes[3]={1,cut-1,p.pl_len-cut};
-            if(parts==2){offsets[1]=cut;sizes[0]=cut;sizes[1]=p.pl_len-cut;}
+            size_t offsets[5]={0},cuts[]={1,cut,host+len-1};unsigned parts=1;
+            unsigned markers=m->position==DPI_POS_ENDHOST?3:2;
+            if(m->position==DPI_POS_GOOGLE_2){cuts[0]=2;markers=1;}
+            for(unsigned k=0;k<markers;++k)
+                if(cuts[k]>offsets[parts-1]&&cuts[k]<p.pl_len)offsets[parts++]=cuts[k];
+            offsets[parts]=p.pl_len;
+            if(batch->count+parts>DPI_BACKEND_BATCH)return -1;
             for(unsigned j=0;j<parts;++j){unsigned piece=m->kind==DPI_MOD_DISORDER?parts-1-j:j;
-                size_t off=offsets[piece],bytes=sizes[piece];
+                size_t off=offsets[piece],bytes=offsets[piece+1]-off;
                 if(prefix+(off==0?m->overlap:0)>=1400)return 0;
                 size_t capacity=1400-prefix-(off==0?m->overlap:0);
                 while(bytes){size_t amount=bytes<capacity?bytes:capacity;
-                    if(batch->count==DPI_BACKEND_BATCH||original_piece(&batch->packets[batch->count],b,&p,off,amount,m->overlap,m->position==2))return 0;
+                    if(batch->count==DPI_BACKEND_BATCH||original_piece(&batch->packets[batch->count],b,&p,off,amount,m->overlap,m->position))return 0;
                     ++batch->count;off+=amount;bytes-=amount;
                 }
             }
@@ -324,7 +383,8 @@ int dpi_backend_record(const uint8_t *b,size_t n,const struct dpi_recipe *r,cons
     return dpi_backend_build(frame,prefix+record_length,r,batch);
 }
 int dpi_backend_hello(const uint8_t *b,size_t n,const struct dpi_recipe *r,const uint8_t *record,size_t record_length,uint32_t sequence,size_t cut,size_t extension_cut,struct dpi_batch *batch) {
-    if(!record||!record_length||!dpi_backend_supported(r,6))return 0;
+    /* Если части не удержаны, нельзя задним числом применить новый рецепт. */
+    if(!record||!record_length||dpi_recipe_extended(r)||!dpi_backend_supported(r,6))return 0;
     struct pkt p;if(pkt_parse(b,n,&p)||p.proto!=6||!dpi_backend_client_supported(r,&p)||(p.tcp_flags&(PKT_F_SYN|PKT_F_FIN|PKT_F_RST|0x20)))return 0;
     if(r->count==1&&r->mods[0].kind==DPI_MOD_HOSTFAKE){
         size_t prefix=(size_t)(p.pl-b),l4=p.family==4?(b[0]&15u)*4:40;
@@ -352,7 +412,7 @@ int dpi_backend_hello(const uint8_t *b,size_t n,const struct dpi_recipe *r,const
     if(original){if(batch->count+2>DPI_BACKEND_BATCH)return -1;
         size_t offsets[2]={0,cut},sizes[2]={cut,p.pl_len-cut};
         for(unsigned j=0;j<2;++j){unsigned k=original->kind==DPI_MOD_DISORDER?1-j:j;
-            if(original_piece(&batch->packets[batch->count+j],b,&p,offsets[k],sizes[k],original->overlap,original->position==2))return 0;}
+            if(original_piece(&batch->packets[batch->count+j],b,&p,offsets[k],sizes[k],original->overlap,original->position))return 0;}
         batch->count+=2;batch->drop_original=true;
     }
     return 1;

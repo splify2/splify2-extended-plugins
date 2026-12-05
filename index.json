@@ -1,6 +1,6 @@
 {
-  "expires": "2026-12-30T14:16:59Z",
-  "generated": "2026-11-30T14:16:59Z",
+  "expires": "2027-01-04T20:56:25Z",
+  "generated": "2026-12-05T20:56:25Z",
   "mirrors": [
     "https://splify2.github.io/splify2-extended-plugins/",
     "https://cdn.jsdelivr.net/gh/splify2/splify2-extended-plugins@gh-pages/"
@@ -45,6 +45,97 @@
       ],
       "type": "plugin",
       "versions": [
+        {
+          "assets": {
+            "aarch64_cortex-a53": {
+              "installed": 151384,
+              "path": "tgws/2.4.0/tgws-2.4.0-aarch64_cortex-a53.s2p",
+              "sha256": "38b590615bbad20a87a63a677929b762fec1995130da5221b3e0995818004a6b",
+              "size": 80505
+            },
+            "aarch64_cortex-a72": {
+              "installed": 145528,
+              "path": "tgws/2.4.0/tgws-2.4.0-aarch64_cortex-a72.s2p",
+              "sha256": "7eb782286b3c8fe0c029f57691a5181ffebd84fb98b6109aeb9fcf414eb0d96f",
+              "size": 77123
+            },
+            "aarch64_cortex-a73": {
+              "installed": 145528,
+              "path": "tgws/2.4.0/tgws-2.4.0-aarch64_cortex-a73.s2p",
+              "sha256": "5c3a6fb625bf71e82bc58b2a584832df6bee000316f90b981d4fa6843f55fa2f",
+              "size": 77125
+            },
+            "aarch64_generic": {
+              "installed": 143544,
+              "path": "tgws/2.4.0/tgws-2.4.0-aarch64_generic.s2p",
+              "sha256": "828ca5fa95ecc5f66518aa1ab8dafcf32c15c00c304b393be521389a2427bf6d",
+              "size": 77447
+            },
+            "arm_cortex-a7": {
+              "installed": 145772,
+              "path": "tgws/2.4.0/tgws-2.4.0-arm_cortex-a7.s2p",
+              "sha256": "ed605ef6d0e994781f0e1a4fb7088f5ba86b2a0e6ecceea31c872bd44a6a9563",
+              "size": 78079
+            },
+            "arm_cortex-a7_neon-vfpv4": {
+              "installed": 146324,
+              "path": "tgws/2.4.0/tgws-2.4.0-arm_cortex-a7_neon-vfpv4.s2p",
+              "sha256": "2046fb00387ef329f562c4d50a99a26df0369c0bcfcfce3eb9e54baf8a52596b",
+              "size": 79177
+            },
+            "arm_cortex-a9": {
+              "installed": 146480,
+              "path": "tgws/2.4.0/tgws-2.4.0-arm_cortex-a9.s2p",
+              "sha256": "0b1de93a14cb35e829373e902928f0379aa8344f1aba24de0dcc91f56f4b9f2f",
+              "size": 78319
+            },
+            "arm_cortex-a9_neon": {
+              "installed": 147224,
+              "path": "tgws/2.4.0/tgws-2.4.0-arm_cortex-a9_neon.s2p",
+              "sha256": "a3749f4784b9283d2ce5b4477ac0a6646668abee90042beafe38b82fe0f36a65",
+              "size": 79204
+            },
+            "arm_cortex-a9_vfpv3-d16": {
+              "installed": 147224,
+              "path": "tgws/2.4.0/tgws-2.4.0-arm_cortex-a9_vfpv3-d16.s2p",
+              "sha256": "69879c5f4a36c744e162b970ba8e76e690b7ea3fb46b2d85072304c34da650e0",
+              "size": 79205
+            },
+            "mips_24kc": {
+              "installed": 179300,
+              "path": "tgws/2.4.0/tgws-2.4.0-mips_24kc.s2p",
+              "sha256": "2647f6ba2192e0aa20881b6ee414b78ed1eb120e72234dc70480e202f7ca66c1",
+              "size": 91146
+            },
+            "mipsel_24kc": {
+              "installed": 179220,
+              "path": "tgws/2.4.0/tgws-2.4.0-mipsel_24kc.s2p",
+              "sha256": "92f0f1a8dc4f2c9c7dcafb9bfa1dfd2644768ad3cfaa758f5b81cc9aff2a3404",
+              "size": 90547
+            },
+            "x86_64": {
+              "installed": 150416,
+              "path": "tgws/2.4.0/tgws-2.4.0-x86_64.s2p",
+              "sha256": "87794baf18f1eb6891eddd585d11c508dd1a8474f69bbd0a3dbf908706ea95e6",
+              "size": 77182
+            }
+          },
+          "compat": {
+            "splify2-api": "^1.0",
+            "steer-api": "^1.5",
+            "steer-crypto": "^2.0"
+          },
+          "provides": {
+            "commands": [
+              "tgws-probe"
+            ],
+            "kinds": [
+              "tgws"
+            ]
+          },
+          "released": "2026-12-05T20:56:25Z",
+          "version": "2.4.0"
+        },
         {
           "assets": {
             "aarch64_cortex-a53": {

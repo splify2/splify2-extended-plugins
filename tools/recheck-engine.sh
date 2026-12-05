@@ -3,7 +3,7 @@
 # Для MIPS и ARM Alpine не даёт всех нужных float ABI: собираем разделяемый OpenSSL
 # под ту же цель zig. В архив .so не попадают: на устройстве их даёт libopenssl3.
 set -eu
-docker run -i --rm --entrypoint sh -v "$1:/source:ro" -v "$2:/out" \
+docker run -i --rm --network=host --entrypoint sh -v "$1:/source:ro" -v "$2:/out" \
     -e "CC=zig cc -target $3 -mcpu=$4" -e "TARGET=$3" -e "INTERP=$5" -e "OWNER=$(id -u):$(id -g)" \
     "${STEER_BUILDER_IMAGE:-steer-builder:wolfssl}" -es <<'BUILD'
 set -eu

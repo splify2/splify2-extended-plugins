@@ -5,22 +5,17 @@ name: Выпуск
 # подключает пакет splify2: files/etc/steer/plugins/repos.d/splify2-extended-plugins.json).
 #
 #   tgws      — программа из дерева ядра steer (STEER_REF), по архиву на каждую из архитектур build/arches.sh;
-#   recheck   — движок steer-dpi-live из закрытого репозитория recheck (секрет RECHECK_TOKEN), 10 архитектур прежнего выпуска;
+#   recheck   — движок steer-dpi-live из plugins/recheck/engine (GPL-3.0-only), 10 архитектур прежнего выпуска;
 #   warpbox-ui — без машинного кода, один архив -all.
 #
-# Секреты: S2P_KEY_PLUGINS (подпись архивов), S2P_KEY_INDEX (подпись индекса), RECHECK_TOKEN (чтение xyzmean/recheck).
-# Без ключей выпуск не начинается; RECHECK_TOKEN нужен, только когда выпускается recheck. В gh-pages пишет GITHUB_TOKEN этого репозитория.
+# Секреты: S2P_KEY_PLUGINS (подпись архивов), S2P_KEY_INDEX (подпись индекса).
+# Без ключей выпуск не начинается. В gh-pages пишет GITHUB_TOKEN этого репозитория.
 on:
   workflow_dispatch:
     inputs:
       steer_ref:
         description: 'Тег или ветка splify2/steer, для tgws и ReCheck (для ReCheck — 2.4 с plugins/recheck)'
         required: true
-        type: string
-      recheck_ref:
-        description: 'Ветка или тег xyzmean/recheck для движка recheck'
-        required: false
-        default: 'steer-plugin'
         type: string
       plugins:
         description: 'Какие плагины выпустить (через пробел); пусто — все'
@@ -56,13 +51,10 @@ jobs:
         env:
           S2P_KEY_PLUGINS: ${{ secrets.S2P_KEY_PLUGINS }}
           S2P_KEY_INDEX: ${{ secrets.S2P_KEY_INDEX }}
-          RECHECK_TOKEN: ${{ secrets.RECHECK_TOKEN }}
-          WANT_RECHECK: ${{ steps.want.outputs.recheck }}
         run: |
           miss=""
           [ -n "$S2P_KEY_PLUGINS" ] || miss="$miss S2P_KEY_PLUGINS"
           [ -n "$S2P_KEY_INDEX" ] || miss="$miss S2P_KEY_INDEX"
-          [ "$WANT_RECHECK" != true ] || [ -n "$RECHECK_TOKEN" ] || miss="$miss RECHECK_TOKEN"
           [ -z "$miss" ] || { echo "::error::нет секретов:$miss — архивы и индекс подписываются только ключами splify2"; exit 1; }
       - uses: actions/checkout@v4
       - uses: actions/checkout@v4
@@ -132,13 +124,6 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/checkout@v4
         with:
-          repository: xyzmean/recheck
-          ref: ${{ inputs.recheck_ref }}
-          token: ${{ secrets.RECHECK_TOKEN }}
-          persist-credentials: false
-          path: engine
-      - uses: actions/checkout@v4
-        with:
           repository: splify2/steer
           ref: ${{ inputs.steer_ref }}
           path: steer
@@ -156,10 +141,10 @@ jobs:
           git clone -q --depth 1 --branch "$SDK_REF" https://github.com/splify2/plugin-sdk "$sdk"
           (cd "$sdk" && sh build.sh)
           docker build -q -t steer-builder:wolfssl steer/build
-          STEER_DIR="$PWD/steer" RECHECK_SRC="$PWD/engine" S2P="$sdk/bin/s2p" \
+          STEER_DIR="$PWD/steer" RECHECK_SRC="$PWD/plugins/recheck/engine" S2P="$sdk/bin/s2p" \
             S2P_OUT_DIR="$RUNNER_TEMP/dist" sh plugins/build.sh recheck
           . plugins/recheck/steer.src
-          python3 tests/recheck-package.py "steer/$STEER_PATH" "$(cat engine/VERSION)" "$STEER_ARCH" "$RUNNER_TEMP"/dist/recheck-*.s2p
+          python3 tests/recheck-package.py "steer/$STEER_PATH" "$(cat plugins/recheck/engine/VERSION)" "$STEER_ARCH" "$RUNNER_TEMP"/dist/recheck-*.s2p
       - name: Подписать архив ключом plugins
         env:
           S2P_KEY_PLUGINS: ${{ secrets.S2P_KEY_PLUGINS }}
@@ -286,7 +271,7 @@ jobs:
           body: |
             Плагины splify2-extended-plugins. Ставятся из вкладки «Плагины» splify2 (репозиторий
             splify2-extended-plugins подключён по умолчанию) или `steer plugin install <id>`.
-            Дерево steer: ${{ inputs.steer_ref }}. Ревизия движка ReCheck (если выбран): ${{ inputs.recheck_ref }}.
+            Дерево steer: ${{ inputs.steer_ref }}.
 
       - name: Индекс репозитория (gh-pages)
         env:

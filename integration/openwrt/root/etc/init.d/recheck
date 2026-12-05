@@ -1,0 +1,66 @@
+#!/bin/sh /etc/rc.common
+# ReCheck — обход DPI на прямом трафике (самостоятельная служба, см. /usr/lib/recheck/recheck.sh).
+# Включается настройкой recheck.main.enabled=1; перехват — fail-open, строгий режим — recheck.main.strict=1.
+
+START=96
+STOP=10
+USE_PROCD=1
+
+. "${RECHECK_SH:-/usr/lib/recheck/recheck.sh}"
+
+start_service() {
+    rm -f "$RECHECK_RUN/conflict"
+    [ "$(rc_get enabled 0)" = 1 ] || { rc_drop_table; return 0; }
+    [ -x "$RECHECK_BIN" ] || { rc_drop_table; return 0; }
+    umask 077
+    mkdir -p "$RECHECK_RUN" /etc/recheck
+    if [ -f /usr/lib/steer/plugins/recheck/plugin.json ]; then
+        echo "Установлен плагин ReCheck для steer: служба не запускается" > "$RECHECK_RUN/conflict"
+        logger -t recheck "$(cat "$RECHECK_RUN/conflict")"
+        rc_drop_table
+        return 0
+    fi
+    if rc_splify2_active; then
+        echo "$RECHECK_CONFLICT_MSG" > "$RECHECK_RUN/conflict"
+        logger -t recheck "$RECHECK_CONFLICT_MSG"
+        rc_drop_table
+        return 0
+    fi
+    wan="$(rc_wan_dev)"
+    [ -n "$wan" ] || { logger -t recheck "нет WAN — жду подключения"; rc_drop_table; return 0; }
+    # Очередь отдаёт движку состояние соединения только с nf_conntrack_netlink — без него ядро
+    # отказывает в настройке очереди («Not supported»).
+    [ -d /sys/module/nf_conntrack_netlink ] || modprobe nf_conntrack_netlink 2>/dev/null ||
+        { logger -t recheck "нет модуля nf_conntrack_netlink — поставьте kmod-nf-conntrack-netlink"; rc_drop_table; return 0; }
+    # Счётчики пакетов соединения нужны правилам таблицы.
+    echo 1 > /proc/sys/net/netfilter/nf_conntrack_acct 2>/dev/null
+    byp="flags bypass"
+    [ "$(rc_get strict 0)" = 1 ] && byp=""
+    # shellcheck disable=SC2046
+    rc_nft "$wan" "$byp" $(rc_lan_devs) > "$RECHECK_RUN/recheck.nft" &&
+        { nft delete table inet "$RECHECK_TABLE" 2>/dev/null; nft -f "$RECHECK_RUN/recheck.nft"; } ||
+        { logger -t recheck "таблица nftables не встала"; return 1; }
+    # Карта очередь → интерфейс собирается здесь же: хук WAN сообщает движку о смене пути.
+    echo "$wan" > "$RECHECK_RUN/dev"
+    echo "$RECHECK_QUEUE $(rc_wan_logical)" > "$RECHECK_RUN/wan.map"
+    ACTION=ifup INTERFACE="$(rc_wan_logical)" RECHECK_WAN_MAP="$RECHECK_RUN/wan.map" \
+        RECHECK_QUEUE_MIN=$RECHECK_QUEUE RECHECK_QUEUE_MAX=$RECHECK_QUEUE \
+        /usr/sbin/recheck-wan-event >/dev/null 2>&1
+    [ -f "$RECHECK_RUN/$RECHECK_QUEUE.path" ] || echo "1 $wan" > "$RECHECK_RUN/$RECHECK_QUEUE.path"
+    procd_open_instance
+    # shellcheck disable=SC2046
+    procd_set_param command "$RECHECK_BIN" $(rc_args "$wan")
+    procd_set_param respawn 3600 5 5
+    procd_set_param stdout 1
+    procd_set_param stderr 1
+    procd_close_instance
+}
+
+stop_service() {
+    rc_drop_table
+    rm -f "$RECHECK_RUN/$RECHECK_QUEUE.pid" "$RECHECK_RUN/wan.map"
+}
+
+service_triggers() {
+    procd_add_reload_trigger recheck
+}

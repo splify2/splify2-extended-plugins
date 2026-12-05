@@ -1,0 +1,13 @@
+{
+	"admin/services/recheck": {
+		"title": "ReCheck",
+		"order": 61,
+		"action": {
+			"type": "view",
+			"path": "recheck/main"
+		},
+		"depends": {
+			"acl": [ "luci-app-recheck" ]
+		}
+	}
+}

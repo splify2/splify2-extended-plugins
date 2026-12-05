@@ -1,0 +1,31 @@
+#!/bin/sh
+# GPL-3.0-only adapter; the separately executed recheck engine is independent.
+set -eu
+queue=${1:?queue required}
+config=${2:?configuration required}
+case "$queue" in ''|0*|*[!0-9]*) exit 2;; esac
+[ "$queue" -ge 9000 ] && [ "$queue" -le 9508 ] || exit 2
+[ $((queue % 2)) -eq 0 ] || exit 2
+[ -r "$config" ] || { echo 'recheck configuration unavailable' >&2; exit 2; }
+engine=${RECHECK_BINARY:-/usr/sbin/steer-dpi-live}
+[ -x "$engine" ] || exit 2
+slot=$(((queue - 9000) / 2 + 1))
+route=$((slot * 1048576 + 1073741824))
+watch=$((queue + 1))
+set -- --queue "$queue" --watch-queue "$watch" --skip-mark 0xe0000000 --probe-mark 0x1000 --probe-route-mark "$route" --learn
+count=0
+line=''
+while IFS= read -r line || [ -n "$line" ]; do
+ case "$line" in ''|\#*) line=''; continue;; esac
+ count=$((count + 1));[ "$count" -le 16 ] && [ "${#line}" -le 512 ] || exit 2
+ case "$line" in
+  interface=*|epoch=*|path-file=*|pid-file=*|state=*|ca=*|priors=*|probe-resource=*|cache-limit=*|family-limit=*|predict-limit=*)
+   key=${line%%=*};value=${line#*=};[ -n "$value" ] || exit 2
+   set -- "$@" "--$key" "$value";;
+  watch-active) set -- "$@" --watch-active;;
+  strict) set -- "$@" --strict;;
+  *) echo 'unknown recheck configuration key' >&2;exit 2;;
+ esac
+ line=''
+done < "$config"
+exec "$engine" "$@"

@@ -1,0 +1,151 @@
+#!/bin/sh
+# rpcd: страница Services → ReCheck (luci-app-recheck, в пакете recheck).
+#
+#   status  состояние: служба, очередь, WAN, счётчики пакетов, изученное (файл памяти движка как
+#           есть), последние события, настройки, сопутствующий splify2;
+#   set     записать настройки и применить (включение, выключение, перезапуск);
+#   forget  забыть изученное.
+. "${JSHN_SH:-/usr/share/libubox/jshn.sh}"
+. "${RECHECK_SH:-/usr/lib/recheck/recheck.sh}"
+INIT=${RECHECK_INIT:-/etc/init.d/recheck}
+
+fail() { json_init; json_add_boolean ok 0; json_add_string error "$1"; json_dump; exit 0; }
+b() { [ "$1" = 1 ] && echo 1 || echo 0; }
+
+version() {
+    awk '/^P:recheck$/ { f = 1; next } f && /^V:/ { sub(/^V:/, ""); print; exit } /^$/ { f = 0 }' \
+        /lib/apk/db/installed 2>/dev/null
+}
+
+case "$1" in
+list)
+    echo '{"status":{},"set":{"enabled":true,"wan":"x","strict":true,"persist":true,"watch_active":true,"cache_limit":1,"family_limit":1,"predict_limit":1,"resources":[]},"forget":{}}'
+    ;;
+call)
+case "$2" in
+status)
+    json_init
+    json_add_boolean ok 1
+    json_add_boolean installed "$([ -x "$RECHECK_BIN" ] && echo 1 || echo 0)"
+    json_add_string version "$(version)"
+    rc_running && _run=1 || _run=0
+    json_add_boolean running "$_run"
+    json_add_boolean enabled "$(b "$(rc_get enabled 0)")"
+    json_add_boolean strict "$(b "$(rc_get strict 0)")"
+    json_add_boolean persist "$(b "$(rc_get persist 0)")"
+    json_add_boolean watch_active "$(b "$(rc_get watch_active 0)")"
+    json_add_int cache_limit "$(rc_get cache_limit 0)"
+    json_add_int family_limit "$(rc_get family_limit 0)"
+    json_add_int predict_limit "$(rc_get predict_limit 0)"
+    json_add_string wan "$(rc_wan_logical)"
+    json_add_string wan_dev "$(rc_wan_dev)"
+    json_add_string lan_devs "$(rc_lan_devs)"
+    json_add_int queue "$RECHECK_QUEUE"
+    json_add_int watch_queue "$RECHECK_WATCH"
+    json_add_array resources
+    for _r in $(rc_list probe_resource | head -4); do json_add_string '' "$_r"; done
+    json_close_array
+    json_add_array interfaces
+    for _i in $(uci -q show network | sed -n "s/^network\.\([A-Za-z0-9_-]*\)=interface$/\1/p"); do
+        [ "$_i" = loopback ] && continue
+        json_add_string '' "$_i"
+    done
+    json_close_array
+    # Конфликт: ReCheck в splify2 занят перехватом.
+    if rc_splify2_active; then
+        json_add_boolean conflict 1
+        json_add_string message "$RECHECK_CONFLICT_MSG"
+    else
+        json_add_boolean conflict 0
+        json_add_string message ""
+    fi
+    _cnt="$(nft list table inet "$RECHECK_TABLE" 2>/dev/null | awk -v q="$RECHECK_QUEUE" -v w="$RECHECK_WATCH" '
+        / counter packets / { for (i = 1; i < NF; i++) if ($i == "packets") n = $(i + 1)
+            if ($NF == q) a += n; else if ($NF == w) b += n }
+        END { printf "%d %d", a, b }')"
+    json_add_int queued "${_cnt% *}"
+    json_add_int watched "${_cnt#* }"
+    json_add_boolean table "$(nft list table inet "$RECHECK_TABLE" >/dev/null 2>&1 && echo 1 || echo 0)"
+    _st="$(rc_state_path)"
+    if [ -s "$_st" ]; then json_add_string state "$(head -c 262144 "$_st")"; else json_add_string state ""; fi
+    json_add_string events "$(logread -e steer-dpi-live 2>/dev/null |
+        sed -n 's/^[A-Za-z]* [A-Za-z]* *[0-9]* \([0-9:]*\) .*: \(event=[a-z-]* .*host=[^ ]* ip=[^ ]* port=[0-9]*\).*/\1 \2/p' | tail -80)"
+    json_dump
+    ;;
+
+set)
+    read -r input
+    json_load "$input" 2>/dev/null || fail "Запрос не разобран"
+    json_get_var wan wan
+    json_get_var enabled enabled
+    json_get_var strict strict
+    json_get_var persist persist
+    json_get_var watch watch_active
+    json_get_var cl cache_limit
+    json_get_var fl family_limit
+    json_get_var pl predict_limit
+    case "$wan" in *[!A-Za-z0-9_-]*) fail "Недопустимое имя интерфейса" ;; esac
+    for _n in "$cl" "$fl" "$pl"; do
+        case "$_n" in *[!0-9]*) fail "Предел — целое число" ;; esac
+        [ -z "$_n" ] || [ "$_n" -eq 0 ] || [ "$_n" -ge 16 ] || fail "Предел — 0 или не меньше 16"
+    done
+    set --
+    if json_is_a resources array; then
+        json_select resources
+        _i=1
+        while json_is_a "$_i" string; do
+            json_get_var _u "$_i"
+            case "$_u" in https://*) ;; *) fail "Адрес проверки — только https://" ;; esac
+            case "$_u" in *[!A-Za-z0-9:/._~%?=\&+@!\$\'\(\)*,\;#-]*) fail "Недопустимый адрес проверки" ;; esac
+            [ "${#_u}" -le 500 ] || fail "Адрес проверки длиннее 500 знаков"
+            set -- "$@" "$_u"
+            _i=$((_i + 1))
+        done
+        json_select ..
+        [ "$#" -le 4 ] || fail "Адресов проверки — не больше 4"
+        _setres=1
+    else
+        _setres=0
+    fi
+    case "$enabled" in 1|true) _en=1 ;; 0|false) _en=0 ;; *) _en="$(rc_get enabled 0)" ;; esac
+    [ "$_en" = 1 ] && rc_splify2_active && fail "$RECHECK_CONFLICT_MSG"
+    [ "$_en" = 1 ] && [ ! -x "$RECHECK_BIN" ] && fail "Движок не установлен"
+    _old="$(rc_state_path)"
+    "$INIT" stop >/dev/null 2>&1
+    [ -n "$wan" ] && uci -q set recheck.main.wan="$wan"
+    uci -q set recheck.main.enabled="$_en"
+    [ -n "$strict" ] && uci -q set recheck.main.strict="$(case "$strict" in 1|true) echo 1 ;; *) echo 0 ;; esac)"
+    [ -n "$persist" ] && uci -q set recheck.main.persist="$(case "$persist" in 1|true) echo 1 ;; *) echo 0 ;; esac)"
+    [ -n "$watch" ] && uci -q set recheck.main.watch_active="$(case "$watch" in 1|true) echo 1 ;; *) echo 0 ;; esac)"
+    [ -n "$cl" ] && uci -q set recheck.main.cache_limit="$cl"
+    [ -n "$fl" ] && uci -q set recheck.main.family_limit="$fl"
+    [ -n "$pl" ] && uci -q set recheck.main.predict_limit="$pl"
+    if [ "$_setres" = 1 ]; then
+        uci -q delete recheck.main.probe_resource
+        for _u in "$@"; do uci add_list recheck.main.probe_resource="$_u"; done
+    fi
+    uci commit recheck || fail "Настройки не записались — нет места на флеше?"
+    _new="$(rc_state_path)"
+    mkdir -p /etc/recheck
+    # Память движка переезжает вместе с переключателем «хранить на флеше».
+    [ "$_new" != "$_old" ] && [ -s "$_old" ] && cp "$_old" "$_new" 2>/dev/null && rm -f "$_old"
+    if [ "$_en" = 1 ]; then
+        "$INIT" enable >/dev/null 2>&1
+        "$INIT" start >/dev/null 2>&1
+    else
+        "$INIT" disable >/dev/null 2>&1
+    fi
+    json_init; json_add_boolean ok 1; json_dump
+    ;;
+
+forget)
+    "$INIT" stop >/dev/null 2>&1
+    rm -f "$RECHECK_STATE_TMP" "$RECHECK_STATE_FLASH"
+    [ "$(rc_get enabled 0)" = 1 ] && "$INIT" start >/dev/null 2>&1
+    json_init; json_add_boolean ok 1; json_dump
+    ;;
+
+*) fail "Неизвестный метод" ;;
+esac
+;;
+esac

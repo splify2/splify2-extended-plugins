@@ -1,0 +1,17 @@
+#!/bin/sh
+# WAN сменился: движку — новый путь (SIGHUP); службе, ждавшей WAN, — запуск.
+[ -x /usr/sbin/recheck-wan-event ] || exit 0
+case "${ACTION:-}" in ifup|ifupdate|ifdown) ;; *) exit 0 ;; esac
+[ "$(uci -q get recheck.main.enabled)" = 1 ] || exit 0
+[ "$INTERFACE" = "$(uci -q get recheck.main.wan || echo wan)" ] || exit 0
+. /usr/lib/recheck/recheck.sh
+if rc_running && [ "$(cat "$RECHECK_RUN/dev" 2>/dev/null)" != "$(rc_wan_dev)" ] && [ -n "$(rc_wan_dev)" ]; then
+    # Другое устройство WAN — таблица пишется заново.
+    /etc/init.d/recheck restart
+elif rc_running; then
+    RECHECK_WAN_MAP="$RECHECK_RUN/wan.map" RECHECK_QUEUE_MIN=$RECHECK_QUEUE RECHECK_QUEUE_MAX=$RECHECK_QUEUE \
+        /usr/sbin/recheck-wan-event
+elif [ "$ACTION" = ifup ]; then
+    /etc/init.d/recheck start
+fi
+exit 0

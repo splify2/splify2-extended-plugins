@@ -1,0 +1,11 @@
+#!/bin/sh
+[ -n "${IPKG_INSTROOT}" ] && exit 0
+# Методы ubus страницы (rpcd: /usr/libexec/rpcd/recheck) rpcd читает при старте. В фоне: установку
+# могут запускать из самого rpcd, и перезапуск оборвал бы её ответ.
+[ -x /etc/init.d/rpcd ] && ( sleep 2; /etc/init.d/rpcd restart ) >/dev/null 2>&1 &
+rm -f /tmp/luci-indexcache* /tmp/luci-modulecache/* 2>/dev/null
+# Обновление запущенной службы — перезапуск новым движком. Установка сама ничего не включает.
+if [ -x /etc/init.d/recheck ] && [ "$(uci -q get recheck.main.enabled)" = 1 ]; then
+	/etc/init.d/recheck restart >/dev/null 2>&1
+fi
+exit 0

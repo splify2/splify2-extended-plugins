@@ -1,0 +1,11 @@
+{
+	"luci-app-recheck": {
+		"description": "ReCheck",
+		"read": {
+			"ubus": { "recheck": [ "status" ] }
+		},
+		"write": {
+			"ubus": { "recheck": [ "set", "forget" ] }
+		}
+	}
+}

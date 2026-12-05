@@ -1,0 +1,9 @@
+#!/bin/sh
+[ -n "${IPKG_INSTROOT}" ] && exit 0
+# Снятие пакета: остановить службу и убрать таблицу; при обновлении (apk зовёт скрипт и тогда) —
+# postinst запустит заново, если служба включена.
+if [ -x /etc/init.d/recheck ]; then
+	/etc/init.d/recheck stop >/dev/null 2>&1
+	/etc/init.d/recheck disable >/dev/null 2>&1
+fi
+exit 0

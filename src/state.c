@@ -149,11 +149,13 @@ static bool recipe_read(struct cursor *c,const struct layout *l,uint8_t proto,bo
     for(unsigned j=0;j<r->count;++j){struct dpi_modification *m=&r->mods[j];
         if(!integer(c,DPI_MOD_KINDS-1,&n))return false;
         m->kind=(enum dpi_mod_kind)n;
-        if(!integer(c,4,&n))return false;
+        /* Размер раскладки DPI9 не меняется. Допустимые пары кода и числа
+         * повторов проверяет dpi_backend_supported после разбора. */
+        if(!integer(c,DPI_RECIPE_REPEATS_MAX,&n))return false;
         m->repeats=(uint16_t)n;
         if(!integer(c,127,&n))return false;
         m->fooling=(uint8_t)n;
-        if(!integer(c,2,&n))return false;
+        if(!integer(c,DPI_RECIPE_POSITION_MAX,&n))return false;
         m->position=(uint8_t)n;
         if(l->overlap){if(!integer(c,1024,&n))return false;
         m->overlap=(uint16_t)n;}
@@ -217,30 +219,14 @@ static bool entry_read(struct cursor *cur,const struct layout *l,uint32_t epoch,
     if(!ip||!host||(!host_valid(host)&&!(c->target.variant>=3&&!strcmp(host,"-")))||inet_pton(c->target.family==4?AF_INET:AF_INET6,ip,c->target.address)!=1)return false;
     if(c->target.variant<3)strcpy(c->target.host,host);
     else if(strcmp(host,"-"))return false;
-    if(!integer(cur,UINT32_MAX,&n)||(!n&&!l->outcomes))return false;
-    c->winner.id=(uint32_t)n;
-    if(!integer(cur,DPI_MAX_MODS,&n)||(!n&&!l->outcomes))return false;
-    c->winner.count=(uint8_t)n;
-    if((!c->winner.id)!=(!c->winner.count))return false;
-    for(unsigned j=0;j<c->winner.count;++j){struct dpi_modification *m=&c->winner.mods[j];
-        if(!integer(cur,DPI_MOD_KINDS-1,&n))return false;
-        m->kind=(enum dpi_mod_kind)n;
-        if(!integer(cur,4,&n))return false;
-        m->repeats=(uint16_t)n;
-        if(!integer(cur,127,&n))return false;
-        m->fooling=(uint8_t)n;
-        if(!integer(cur,2,&n))return false;
-        m->position=(uint8_t)n;
-        if(l->overlap){if(!integer(cur,1024,&n))return false;
-        m->overlap=(uint16_t)n;}
-    }
+    if(!recipe_read(cur,l,c->target.proto,l->outcomes,&c->winner)||
+       !dpi_recipe_target_allowed(&c->winner,&c->target))return false;
     for(unsigned j=0;j<l->history_kinds;++j){
         if(!integer(cur,65535,&n))return false;
         c->history.successes[j]=(uint16_t)n;
         if(!integer(cur,65535,&n)||n<c->history.successes[j])return false;
         c->history.trials[j]=(uint16_t)n;
     }
-    if(c->winner.id&&!dpi_backend_supported(&c->winner,c->target.proto))return false;
     uint64_t keep=c->target.variant>=3?DPI_UDP_LEARNED_MS:c->confirmed?DPI_LEARNED_MS:DPI_TLS_LEARNED_MS;
     if(l->learned){
         if(!integer(cur,UINT64_MAX,&n)||!expiry_read(n,saved,wall,mono,keep,skew,&c->learned_until_ms)||

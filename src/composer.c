@@ -1,9 +1,50 @@
 #include "composer.h"
+#include "picker.h"
 #include <string.h>
+
+static const struct dpi_recipe yv_tcp[]={
+    {.id=DPI_YV08,.count=1,.mods={{.kind=DPI_MOD_HOSTFAKE,.repeats=1,.fooling=DPI_FOOL_TS,.position=DPI_HOST_GOOGLE_TS}}},
+    {.id=DPI_YV_SNIEXT_OV1,.count=1,.mods={{.kind=DPI_MOD_SPLIT,.repeats=1,.position=DPI_POS_SNIEXT_OV1,.overlap=1}}},
+    {.id=DPI_YV_GOOGLE_681,.count=1,.mods={{.kind=DPI_MOD_SPLIT,.repeats=1,.position=DPI_POS_GOOGLE_1,.overlap=681}}},
+    {.id=DPI_YV_ENDHOST,.count=1,.mods={{.kind=DPI_MOD_DISORDER,.repeats=1,.position=DPI_POS_ENDHOST}}}
+};
+static const struct dpi_recipe discord_tcp={.id=DPI_DISCORD_GOOGLE_652,.count=1,
+    .mods={{.kind=DPI_MOD_SPLIT,.repeats=1,.position=DPI_POS_GOOGLE_2,.overlap=652}}};
+static const struct dpi_recipe yv_quic={.id=DPI_YV_DEFAULT620,.count=1,
+    .mods={{.kind=DPI_MOD_FAKE_QUIC,.repeats=2,.position=DPI_UDP_RAW_DEFAULT620}}};
+static const struct dpi_recipe discord_udp[]={
+    {.id=DPI_DISCORD_STUN6,.count=1,.mods={{.kind=DPI_MOD_FAKE_STUN,.repeats=6,.position=DPI_UDP_RAW_STUN}}},
+    {.id=DPI_DISCORD_DBANK6,.count=1,.mods={{.kind=DPI_MOD_FAKE_QUIC,.repeats=6,.position=DPI_UDP_RAW_DBANK}}}
+};
+static bool extended_mod(const struct dpi_modification *m) {
+    switch(m->kind){
+    case DPI_MOD_SPLIT:case DPI_MOD_DISORDER:return m->position>DPI_POS_STUN_1;
+    case DPI_MOD_HOSTFAKE:return m->position==DPI_HOST_GOOGLE_TS;
+    case DPI_MOD_FAKE_QUIC:case DPI_MOD_FAKE_STUN:return m->position!=DPI_UDP_FRESH;
+    default:return false;
+    }
+}
+bool dpi_recipe_extended(const struct dpi_recipe *r) {
+    for(unsigned i=0;i<r->count&&i<DPI_MAX_MODS;++i)if(extended_mod(&r->mods[i]))return true;
+    return false;
+}
+static bool same_mod(const struct dpi_modification *a,const struct dpi_modification *b) {
+    return a->kind==b->kind&&a->position==b->position&&a->overlap==b->overlap&&
+           a->repeats==b->repeats&&a->fooling==b->fooling;
+}
+static bool extended_valid(const struct dpi_modification *m,uint8_t proto) {
+    if(proto==6){
+        for(unsigned i=0;i<sizeof(yv_tcp)/sizeof(*yv_tcp);++i)if(same_mod(m,yv_tcp[i].mods))return true;
+        return same_mod(m,discord_tcp.mods);
+    }
+    return proto==17&&(same_mod(m,yv_quic.mods)||same_mod(m,discord_udp[0].mods)||same_mod(m,discord_udp[1].mods));
+}
 bool dpi_recipe_valid(const struct dpi_recipe *r, uint8_t proto) {
     if (!r->id || !r->count || r->count > DPI_MAX_MODS) return false;
     for (unsigned i=0;i<r->count;++i) {
         const struct dpi_modification *m=&r->mods[i];
+        /* Повторы до шести доступны только двум одиночным raw-рецептам. */
+        if(extended_mod(m))return r->count==1&&extended_valid(m,proto);
         if ((unsigned)m->kind >= DPI_MOD_KINDS || !m->repeats || m->repeats>4 ||
             m->position>2 || m->overlap>1024 || (m->fooling & ~127u)) return false;
         unsigned ttl=m->fooling&(DPI_FOOL_TTL4|DPI_FOOL_TTL6|DPI_FOOL_TTL8);
@@ -19,6 +60,30 @@ bool dpi_recipe_valid(const struct dpi_recipe *r, uint8_t proto) {
         if((m->kind==DPI_MOD_QUIC_SPLIT||m->kind==DPI_MOD_QUIC_DISORDER)&&m->repeats!=1)return false;
     }
     return true;
+}
+static bool domain(const char *host,const char *suffix) {
+    size_t n=strlen(host),s=strlen(suffix);
+    return n>=s&&!strcmp(host+n-s,suffix)&&(n==s||host[n-s-1]=='.');
+}
+static bool discord_tcp_target(const struct dpi_target *t) {
+    return t->proto==6&&domain(t->host,"discord.media")&&
+        (t->port==2053||t->port==2083||t->port==2087||t->port==2096||t->port==8443);
+}
+bool dpi_discord_udp_port(uint16_t port,bool dbank) {
+    return (port>=19294&&port<=19344)||(port>=50000&&port<=(dbank?50099:50100));
+}
+bool dpi_target_googlevideo(const struct dpi_target *t) {
+    return t->port==443&&domain(t->host,"googlevideo.com");
+}
+bool dpi_recipe_target_allowed(const struct dpi_recipe *r,const struct dpi_target *t) {
+    if(!dpi_recipe_extended(r))return true;
+    if(!dpi_recipe_valid(r,t->proto))return false;
+    const struct dpi_modification *m=r->mods;
+    if(t->proto==6)return m->kind==DPI_MOD_SPLIT&&m->position==DPI_POS_GOOGLE_2?
+        discord_tcp_target(t):dpi_target_googlevideo(t);
+    if(m->position==DPI_UDP_RAW_DEFAULT620)return (t->variant==1||t->variant==2)&&dpi_target_googlevideo(t);
+    if(m->position==DPI_UDP_RAW_DBANK)return t->variant==4&&dpi_discord_udp_port(t->port,true);
+    return (t->variant==3||t->variant==4)&&dpi_discord_udp_port(t->port,false);
 }
 unsigned dpi_compose(uint8_t proto, const struct dpi_mod_history *h, struct dpi_recipe out[DPI_MAX_CANDIDATES]) {
     memset(out,0,sizeof(*out)*DPI_MAX_CANDIDATES);
@@ -158,6 +223,51 @@ unsigned dpi_compose_udp(uint8_t variant,const struct dpi_mod_history *history,s
         return 4;
     }
     return 2;
+}
+/* У профильного пула номера в таблице — порядок при равной оценке.
+ * Чередование семейств здесь сдвинуло бы второй QUIC fake за split/disorder. */
+static void rank_profile(const struct dpi_mod_history *h,uint8_t stage,uint8_t caps,
+                         struct dpi_recipe *out,unsigned count) {
+    if(!h)return;
+    for(unsigned i=1;i<count;++i){
+        struct dpi_recipe r=out[i];unsigned score;
+        (void)outcome_direct(h,&r,stage,caps,&score);
+        unsigned j=i;
+        while(j){
+            unsigned prev;(void)outcome_direct(h,&out[j-1],stage,caps,&prev);
+            if(prev>=score)break;
+            out[j]=out[j-1];--j;
+        }
+        out[j]=r;
+    }
+}
+unsigned dpi_compose_target(const struct dpi_target *t,const struct dpi_mod_history *h,uint8_t stage,uint8_t caps,
+                            struct dpi_recipe out[DPI_MAX_CANDIDATES]) {
+    unsigned n=t->proto==17?dpi_compose_udp(t->variant,NULL,out):dpi_compose(t->proto,NULL,out);
+    if(t->proto==6&&dpi_target_googlevideo(t)){
+        struct dpi_recipe disorder=out[1];
+        memmove(out+6,out+2,(n-2)*sizeof(*out));
+        out[5]=out[0];
+        out[0]=disorder;memcpy(out+1,yv_tcp,sizeof(yv_tcp));n+=4;
+    }else if(discord_tcp_target(t)){
+        memmove(out+1,out,n*sizeof(*out));out[0]=discord_tcp;++n;
+    }else if(t->proto==17&&(t->variant==1||t->variant==2)&&dpi_target_googlevideo(t)){
+        struct dpi_recipe google2=out[5];
+        memmove(out+3,out+1,4*sizeof(*out));
+        out[1]=yv_quic;out[2]=google2;++n;
+    }else if(t->proto==17&&(t->variant==3||t->variant==4)&&dpi_discord_udp_port(t->port,false)){
+        struct dpi_recipe legacy[4];memcpy(legacy,out,n*sizeof(*out));
+        out[0]=(struct dpi_recipe){.id=201,.count=1,.mods={{.kind=DPI_MOD_FAKE_STUN,.repeats=1}}};
+        unsigned j=1;out[j++]=discord_udp[0];
+        if(t->variant==4&&dpi_discord_udp_port(t->port,true))out[j++]=discord_udp[1];
+        for(unsigned i=t->variant==3?1:0;i<n;++i)out[j++]=legacy[i];
+        n=j;
+    }else{
+        dpi_compose_rank(h,stage,caps,out,n);
+        return n;
+    }
+    rank_profile(h,stage,caps,out,n);
+    return n;
 }
 unsigned dpi_compose_refine(uint16_t failed, struct dpi_recipe *remaining,unsigned count) {
     if(!remaining||count>DPI_MAX_CANDIDATES)return 0;

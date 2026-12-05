@@ -442,7 +442,8 @@ static struct dpi_family_prior *family_open(struct dpi_picker *p,uint8_t family,
 static void family_clear(struct dpi_family_prior *f) {struct dpi_family_prior *next=f->next;struct dpi_lru_node lru=f->lru;memset(f,0,sizeof(*f));f->next=next;f->lru=lru;}
 static bool discovery_recipe(const struct dpi_recipe *r) {
     return dpi_recipe_valid(r,17)&&
-        ((r->count==1&&(r->mods[0].kind==DPI_MOD_FAKE_STUN||r->mods[0].kind==DPI_MOD_FAKE_QUIC))||
+        ((r->count==1&&(r->mods[0].kind==DPI_MOD_FAKE_STUN||
+         (r->mods[0].kind==DPI_MOD_FAKE_QUIC&&r->mods[0].position!=DPI_UDP_RAW_DEFAULT620)))||
          (r->count==2&&r->mods[0].kind==DPI_MOD_FAKE_STUN&&r->mods[1].kind==DPI_MOD_FAKE_QUIC));
 }
 bool dpi_pick_family_restore(struct dpi_picker *p,const struct dpi_family_prior *f) {

@@ -199,7 +199,52 @@ static void backend(void) {
     t=target(1);r.mods[0].kind=DPI_MOD_FAKE_QUIC;
     f=tmpfile();assert(f);assert(dpi_nfqws2_plan(f,&t,&r)==-1);fclose(f);
 }
+static void step2_catalog(void) {
+    struct dpi_target targets[]={
+        {.family=4,.proto=6,.port=443,.host="r1.googlevideo.com"},
+        {.family=4,.proto=6,.port=8443,.host="lax.discord.media"},
+        {.family=4,.proto=17,.variant=1,.port=443,.host="r1.googlevideo.com"},
+        {.family=4,.proto=17,.variant=4,.port=50099}
+    };
+    const unsigned ids[][5]={{2,18,19,20,21},{22,1,2,3,4},{101,107,106,102,103},{201,206,207,205,204}};
+    uint64_t signatures[8];unsigned added=0;
+    struct dpi_recipe pool[DPI_MAX_CANDIDATES];
+    for(unsigned i=0;i<4;++i){
+        struct dpi_mod_history history={0};unsigned stage=i==3?DPI_STAGE_UDP:DPI_STAGE_HANDSHAKE;
+        unsigned n=dpi_compose_target(&targets[i],&history,stage,7,pool);
+        assert(n>=5);
+        for(unsigned j=0;j<5;++j)assert(pool[j].id==ids[i][j]);
+        for(unsigned j=0;j<n;++j){
+            assert(dpi_recipe_valid(&pool[j],targets[i].proto));
+            assert(dpi_recipe_target_allowed(&pool[j],&targets[i]));
+            if(!dpi_recipe_extended(&pool[j]))continue;
+            FILE *f=tmpfile();assert(f&&dpi_nfqws2_plan(f,&targets[i],&pool[j])==-1&&ftell(f)==0);fclose(f);
+            assert(added<8);uint64_t sig=dpi_recipe_signature(&pool[j]);
+            for(unsigned k=0;k<added;++k)assert(signatures[k]!=sig);
+            for(unsigned k=0;k<n;++k)if(k!=j)assert(dpi_recipe_signature(&pool[k])!=sig);
+            signatures[added++]=sig;
+            struct dpi_recipe copy=pool[j];
+            ++copy.mods[0].repeats;assert(dpi_recipe_signature(&copy)!=sig);
+            copy=pool[j];copy.mods[0].position=0;assert(dpi_recipe_signature(&copy)!=sig);
+            copy=pool[j];++copy.id;assert(dpi_recipe_signature(&copy)==sig);
+        }
+        struct dpi_recipe learned=pool[4];
+        dpi_history_record(&history,&learned,stage,7,true);
+        dpi_compose_target(&targets[i],&history,stage,7,pool);
+        assert(pool[0].id==learned.id);
+        dpi_compose_target(&targets[i],&history,stage,6,pool);
+        assert(pool[0].id==ids[i][0]);
+    }
+    assert(added==8);
+    strcpy(targets[0].host,"notgooglevideo.com");
+    assert(dpi_compose_target(&targets[0],NULL,DPI_STAGE_HANDSHAKE,7,pool)==DPI_POOL_SIZE);
+    targets[1].port=443;assert(dpi_compose_target(&targets[1],NULL,DPI_STAGE_HANDSHAKE,7,pool)==DPI_POOL_SIZE);
+    targets[3].port=50100;assert(dpi_compose_target(&targets[3],NULL,DPI_STAGE_UDP,0,pool)==6&&pool[1].id==206);
+    targets[3].variant=3;assert(dpi_compose_target(&targets[3],NULL,DPI_STAGE_UDP,0,pool)==3&&pool[1].id==206);
+    targets[3].port=3478;assert(dpi_compose_target(&targets[3],NULL,DPI_STAGE_UDP,0,pool)==2);
+}
 static void composer(void) {
+    step2_catalog();
     struct dpi_recipe recipes[DPI_MAX_CANDIDATES];struct dpi_mod_history h={0};
     assert(dpi_compose(6,&h,recipes)==DPI_POOL_SIZE);
     assert(recipes[0].mods[0].kind==DPI_MOD_SPLIT);

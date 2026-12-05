@@ -4,6 +4,7 @@
 #include "state.h"
 #include "hello.h"
 #include "detector.h"
+#include "../vendor/zapret2/google_tls_seed.h"
 #include <arpa/inet.h>
 #include <assert.h>
 #include <dirent.h>
@@ -20,12 +21,13 @@
 #include <inttypes.h>
 static void put16(uint8_t *p,unsigned n){p[0]=(uint8_t)(n>>8);p[1]=(uint8_t)n;}
 static void put32(uint8_t *p,uint32_t n){p[0]=(uint8_t)(n>>24);p[1]=(uint8_t)(n>>16);p[2]=(uint8_t)(n>>8);p[3]=(uint8_t)n;}
-static size_t hello(uint8_t *b,bool v6,bool timestamps) {
-    const char *host="service.example.org";size_t hostlen=strlen(host),h=0;
+static size_t hello_for(uint8_t *b,bool v6,bool timestamps,const char *host,bool suffix) {
+    size_t hostlen=strlen(host),h=0;
     uint8_t tls[512]={22,3,3,0,0,1,0,0,0,3,3};h=43;
     tls[h++]=0;put16(tls+h,2);h+=2;tls[h++]=0x13;tls[h++]=1;tls[h++]=1;tls[h++]=0;
     size_t extlen=h;h+=2;put16(tls+h,0);h+=2;put16(tls+h,(unsigned)(hostlen+5));h+=2;
     put16(tls+h,(unsigned)(hostlen+3));h+=2;tls[h++]=0;put16(tls+h,(unsigned)hostlen);h+=2;memcpy(tls+h,host,hostlen);h+=hostlen;
+    if(suffix){put16(tls+h,21);put16(tls+h+2,1);tls[h+4]=0;h+=5;}
     put16(tls+extlen,(unsigned)(h-extlen-2));put16(tls+3,(unsigned)(h-5));put32(tls+5,(uint32_t)((1u<<24)|(h-9)));
     size_t ip=v6?40:20,tcp=timestamps?32:20;memset(b,0,ip+tcp+h);
     if(v6){b[0]=0x60;put16(b+4,(unsigned)(tcp+h));b[6]=6;b[7]=56;b[23]=1;b[39]=2;}
@@ -34,6 +36,9 @@ static size_t hello(uint8_t *b,bool v6,bool timestamps) {
     b[ip+12]=(uint8_t)(tcp/4<<4);b[ip+13]=0x18;put16(b+ip+14,4096);
     if(timestamps){b[ip+20]=1;b[ip+21]=1;b[ip+22]=8;b[ip+23]=10;put32(b+ip+24,50000);put32(b+ip+28,60000);}
     memcpy(b+ip+tcp,tls,h);assert(!dpi_packet_checksums(b,ip+tcp+h));return ip+tcp+h;
+}
+static size_t hello(uint8_t *b,bool v6,bool timestamps) {
+    return hello_for(b,v6,timestamps,"service.example.org",false);
 }
 static uint16_t folded(const uint8_t *p,size_t n,uint32_t sum){for(size_t i=0;i<n;i+=2)sum+=(unsigned)p[i]<<8|(i+1<n?p[i+1]:0);while(sum>>16)sum=(sum&65535)+(sum>>16);return (uint16_t)sum;}
 static void checksums(const uint8_t *b,size_t n,bool badsum){
@@ -404,4 +409,63 @@ static void hostfake_test(void){
         assert(fakes==2&&total==p.pl_len&&!memcmp(bytes,p.pl,p.pl_len));
     }
 }
-int main(void){subnet_state();predict_state();discovery_state();denied_state();state_migration();state_size();tls_family_state();negative_history_state();client_capabilities();packets();nfqueue(6);nfqueue(17);state();family_state();legacy_state();fragmented();large_fake();overlap();hostfake_test();puts("native packet/netlink/state/fragment/reset tests passed");return 0;}
+static void step2_tcp(void){
+    struct dpi_target video={.proto=6,.port=443,.host="r1.googlevideo.com"};
+    struct dpi_target discord={.proto=6,.port=8443,.host="lax.discord.media"};
+    struct dpi_recipe pool[DPI_MAX_CANDIDATES],media[DPI_MAX_CANDIDATES];
+    assert(dpi_compose_target(&video,NULL,DPI_STAGE_HANDSHAKE,7,pool)==14);
+    assert(dpi_compose_target(&discord,NULL,DPI_STAGE_HANDSHAKE,7,media)==11);
+    static struct dpi_batch batch,assembled;
+    uint8_t b[1024],first[1024];
+    for(unsigned v=0;v<2;++v)for(unsigned i=0;i<5;++i){
+        size_t ip=v?40:20,n=hello_for(b,v!=0,true,i==4?discord.host:video.host,true);
+        if(i==4)put16(b+ip+2,discord.port);
+        assert(!dpi_packet_checksums(b,n));struct pkt p;assert(!pkt_parse(b,n,&p));
+        size_t prefix=(size_t)(p.pl-b);
+        const struct dpi_recipe *r=i<4?&pool[1+i]:&media[0];
+        /* Разметка fixture: SNI type на 52, имя на 61, googlevideo начинается на 64. */
+        size_t host=61,len=strlen(i==4?discord.host:video.host);
+        assert(!memcmp(p.pl+host,i==4?discord.host:video.host,len));
+        const size_t slices[][6]={{0,host,host+len},{0,1,53,p.pl_len},{0,1,p.pl_len},
+                                 {0,1,69,host+len-1,p.pl_len},{0,2,p.pl_len}};
+        const unsigned packets[]={5,3,2,4,2};
+        assert(dpi_backend_build(b,n,r,&batch)==1&&batch.count==packets[i]&&batch.drop_original);
+        /* У удержанного начала есть тот же TCP заголовок, но только первые 16 байт TLS. */
+        size_t partial=prefix+16;memcpy(first,b,partial);
+        put16(first+(v?4:2),(unsigned)(partial-(v?40:0)));
+        assert(!dpi_packet_checksums(first,partial));
+        assert(!dpi_backend_build(first,partial,r,&assembled));
+        assert(!dpi_backend_cut(first,partial,r,1,2,&assembled));
+        assert(dpi_backend_record(first,partial,r,p.pl,p.pl_len,p.seq,&assembled)==1);
+        assert(assembled.count==batch.count&&assembled.drop_original);
+        for(unsigned j=0;j<batch.count;++j){
+            const struct dpi_generated *g=&batch.packets[j];struct pkt q;
+            assert(!pkt_parse(g->data,g->length,&q));checksums(g->data,g->length,false);
+            size_t off,bytes,overlap=0;
+            bool fake=i==0&&(j==1||j==3);
+            if(!i){off=j==4?host+len:j?host:0;bytes=j==4?p.pl_len-off:j?len:host;}
+            else{
+                unsigned k=i==3?batch.count-1-j:j;
+                off=slices[i][k];bytes=slices[i][k+1]-off;
+                if(!j)overlap=i==1?1:i==2?681:i==4?652:0;
+            }
+            assert(q.seq==p.seq+(uint32_t)off-(uint32_t)overlap&&q.pl_len==bytes+overlap);
+            assert(q.ack==p.ack&&q.dport==p.dport&&q.sport==p.sport);
+            assert(!memcmp(g->data+ip+24,fake?"\xff\xf7\x9b\x90":"\x00\x00\xc3\x50",4));
+            assert(!memcmp(g->data+ip+28,b+ip+28,4));
+            if(fake){
+                assert(!memcmp(q.pl+len-11,".google.com",11));
+                assert(q.pl[0]>='a'&&q.pl[0]<='z');
+                for(size_t k=1;k<len-11;++k)assert((q.pl[k]>='a'&&q.pl[k]<='z')||(q.pl[k]>='0'&&q.pl[k]<='9'));
+                if(j==3)assert(g->length==batch.packets[1].length&&!memcmp(g->data,batch.packets[1].data,g->length));
+            }else{
+                if(overlap==1)assert(q.pl[0]==0);
+                else if(overlap)assert(!memcmp(q.pl,dpi_google_tls_seed,overlap));
+                assert(!memcmp(q.pl+overlap,p.pl+off,bytes));
+                assert(assembled.packets[j].length==g->length&&!memcmp(assembled.packets[j].data,g->data,g->length));
+            }
+        }
+        if(!i){n=hello_for(b,v!=0,false,video.host,true);assert(!dpi_backend_build(b,n,r,&batch)&&!batch.count&&!batch.drop_original);}
+    }
+}
+int main(void){subnet_state();predict_state();discovery_state();denied_state();state_migration();state_size();tls_family_state();negative_history_state();client_capabilities();packets();nfqueue(6);nfqueue(17);state();family_state();legacy_state();fragmented();large_fake();overlap();hostfake_test();step2_tcp();puts("native packet/netlink/state/fragment/reset tests passed (including step 2 TCP)");return 0;}

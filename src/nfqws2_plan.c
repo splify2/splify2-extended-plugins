@@ -4,6 +4,10 @@
 int dpi_nfqws2_plan(FILE *out, const struct dpi_target *t, const struct dpi_recipe *r) {
     if (!out || !t->port || !dpi_recipe_valid(r,t->proto) ||
         (t->family != 4 && t->family != 6) || !memchr(t->host, 0, sizeof(t->host))) return -1;
+    /* Для новых вариантов нет полного эквивалента в этом экспортёре:
+     * он не переносит raw-блобы, ограничения TS и правила сборки ClientHello.
+     * Отказываем до записи любого аргумента, не подменяем вариант старым. */
+    if(dpi_recipe_extended(r))return -1;
     bool quic = t->proto == 17;
     for (size_t i=0; t->host[i]; ++i) {
         unsigned char c = (unsigned char)t->host[i];

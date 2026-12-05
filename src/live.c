@@ -149,8 +149,9 @@ static int raw_send_client(struct live *l) {
     return dpi_raw_send_client(&l->raw,&l->batch);
 }
 static bool active(const struct live *l) {for(unsigned i=0;i<DPI_MAX_LEGS;++i)if(l->probes.legs[i].stage!=DPI_PROBE_UNUSED)return true;return false;}
-static bool applicable(const struct live *l,const struct dpi_recipe *r,uint8_t proto) {
-    return dpi_backend_supported(r,proto)&&(!l->client_known||proto!=6||dpi_backend_client_supported(r,&l->client_packet));
+static bool applicable(const struct live *l,const struct dpi_recipe *r,const struct dpi_target *t) {
+    return dpi_backend_supported(r,t->proto)&&dpi_recipe_target_allowed(r,t)&&
+        (!l->client_known||t->proto!=6||dpi_backend_client_supported(r,&l->client_packet));
 }
 static unsigned tcp_trials(struct live *l,uint64_t now) {
     unsigned count=0;
@@ -390,7 +391,7 @@ static void refine_failed(struct live *l,const struct dpi_leg *leg,const struct 
         changed+=dpi_compose_fooling(l->failed_tcp,l->failed_fooling,l->candidates,l->count,l->next);
     }
     if(changed){
-        for(unsigned i=l->next;i<l->count;)if(!applicable(l,&l->candidates[i],6)){
+        for(unsigned i=l->next;i<l->count;)if(!applicable(l,&l->candidates[i],&l->target)){
             memmove(l->candidates+i,l->candidates+i+1,(l->count-i-1)*sizeof(l->candidates[0]));--l->count;
         }else ++i;
         target_log("interaction-candidate-added",&leg->target,now_ms(),leg->recipe.id);
@@ -656,9 +657,13 @@ static void signal_event(void *ctx,uint64_t id,const struct dpi_target *t,enum d
     bool warm=cached!=NULL;
     if(!warm&&dpi_pick_cooling(&l->picker,t,now))return;
     struct dpi_recipe known={0},backup={0};struct dpi_mod_history history={0};
-    const struct dpi_recipe *prior_recipe=warm?NULL:dpi_pick_host_prior(&l->picker,t,now);
+    const struct dpi_mod_history *prior=dpi_pick_history(&l->picker,t);
+    /* Для медиахоста собственные пробы важнее подсказки от соседней цели. */
+    const struct dpi_recipe *prior_recipe=warm?NULL:
+        dpi_target_googlevideo(t)&&prior?dpi_pick_exact_prior(&l->picker,t,now):dpi_pick_host_prior(&l->picker,t,now);
+    if(prior_recipe&&!dpi_recipe_target_allowed(prior_recipe,t))prior_recipe=NULL;
     if(prior_recipe)known=*prior_recipe;
-    const struct dpi_mod_history *prior=dpi_pick_history(&l->picker,t);if(prior)history=*prior;
+    if(prior)history=*prior;
     if(cached){known=cached->winner;backup=cached->backup;history=cached->history;}
     l->client_known=false;
     if(t->proto==6&&id)for(unsigned i=0;i<LIVE_STALLED;++i)if(l->stalled[i].used&&l->stalled[i].id==id){
@@ -674,16 +679,17 @@ static void signal_event(void *ctx,uint64_t id,const struct dpi_target *t,enum d
     l->escalated=l->warm_timeout=false;l->failed_tcp=0;l->failed_fooling=0;
     l->verify=false;l->bulk=bulk;l->bulk_known=bulk&&warm?known:(struct dpi_recipe){0};l->bulk_ready=0;l->bulk_known_done=false;l->preflight=false;l->target=*t;l->started=started;l->deadline=started+(bulk?5000:(warm||prior_recipe)?700:10000);l->next=0;l->winner=false;
     dpi_pick_note_class(&l->picker,t,signal);
-    struct dpi_recipe composed[DPI_MAX_CANDIDATES];unsigned count=t->proto==17?dpi_compose_udp(t->variant,NULL,composed):dpi_compose(t->proto,NULL,composed);l->count=0;
-    dpi_compose_rank(&history,t->variant>=3?DPI_STAGE_UDP:bulk?DPI_STAGE_BODY:DPI_STAGE_HANDSHAKE,
-        l->client_known?dpi_backend_client_capabilities(&l->client_packet):0,composed,count);
+    struct dpi_recipe composed[DPI_MAX_CANDIDATES];
+    unsigned count=dpi_compose_target(t,&history,t->variant>=3?DPI_STAGE_UDP:bulk?DPI_STAGE_BODY:DPI_STAGE_HANDSHAKE,
+        l->client_known?dpi_backend_client_capabilities(&l->client_packet):0,composed);l->count=0;
     /* TCP re-tests the winner first and can escalate to a cold search.
      * QUIC holds the user's Initials and has one warm round: skip it there. */
     bool retest=warm&&t->proto==6;
-    for(unsigned i=0;i<count;++i)if((!warm||retest||dpi_recipe_signature(&composed[i])!=dpi_recipe_signature(&known))&&applicable(l,&composed[i],t->proto))l->candidates[l->count++]=composed[i];
+    for(unsigned i=0;i<count;++i)if((!warm||retest||dpi_recipe_signature(&composed[i])!=dpi_recipe_signature(&known))&&applicable(l,&composed[i],t))l->candidates[l->count++]=composed[i];
     /* Нет ни точного опыта, ни семьи: самый вероятный по сопоставимой истории
-     * (имя, подсеть, класс отказа) идёт первым, если доверие достаточно. */
-    if(!known.id&&!l->predict_off){
+     * (имя, подсеть, класс отказа) идёт первым, если доверие достаточно.
+     * Для googlevideo оставляем порядок профиля и собственных проб. */
+    if(!known.id&&!l->predict_off&&!dpi_target_googlevideo(t)){
         /* Выученное вне базового пула (например, рецепт, найденный сменой fooling)
          * добавляется к пулу, а не вытесняет его. */
         struct dpi_recipe proposed[DPI_PREDICT_COLLECT_MAX];
@@ -691,7 +697,7 @@ static void signal_event(void *ctx,uint64_t id,const struct dpi_target *t,enum d
         for(unsigned i=0;i<proposals&&l->count<DPI_MAX_CANDIDATES;++i){
             bool present=false;
             for(unsigned j=0;j<l->count;++j)if(dpi_recipe_signature(&l->candidates[j])==dpi_recipe_signature(&proposed[i]))present=true;
-            if(!present&&applicable(l,&proposed[i],t->proto))l->candidates[l->count++]=proposed[i];
+            if(!present&&applicable(l,&proposed[i],t))l->candidates[l->count++]=proposed[i];
         }
         dpi_pick_predict(&l->picker,t,l->candidates,l->count,now);
     }
@@ -705,7 +711,7 @@ static void signal_event(void *ctx,uint64_t id,const struct dpi_target *t,enum d
             l->candidates[0]=candidate;break;
         }
     }
-    if((!warm||retest)&&known.id&&applicable(l,&known,t->proto)){
+    if((!warm||retest)&&known.id&&applicable(l,&known,t)){
         unsigned found=l->count;for(unsigned i=0;i<l->count;++i)if(dpi_recipe_signature(&l->candidates[i])==dpi_recipe_signature(&known)){found=i;break;}
         if(found<l->count){memmove(l->candidates+1,l->candidates,found*sizeof(known));l->candidates[0]=known;}
         else {
@@ -807,7 +813,7 @@ static void udp_tick(struct live *l,uint64_t now) {
             dpi_pick_invalidate(&l->picker,&s->target,now);s->cached_sent=false;l->state_dirty=true;
             target_log("udp-active-modification-failed",&s->target,now,s->recipe.id);}
         struct dpi_recipe candidates[DPI_MAX_CANDIDATES];
-        unsigned count=dpi_compose_udp(s->target.variant,NULL,candidates);
+        unsigned count=dpi_compose_target(&s->target,NULL,DPI_STAGE_UDP,0,candidates);
         while(s->next<count&&candidates[s->next].id==s->recipe.id)++s->next;
         if(s->next>=count){if(s->trial&&busy)--busy;
             if(s->class_trial){dpi_pick_discovery_failed(&l->picker,&s->target,&s->class_recipe,now);l->state_dirty=true;}
@@ -925,7 +931,9 @@ static int queued(void *ctx,const struct dpi_nfq_packet *q) {
             bool retained_trial=false,class_trial=false;
             if(!recipe&&saved&&!saved->trial&&udp.flow->started==now){
                 const struct dpi_recipe *retained=dpi_pick_exact_prior(&l->picker,&udp.flow->target,now);
+                if(retained&&!dpi_recipe_target_allowed(retained,&udp.flow->target))retained=NULL;
                 const struct dpi_recipe *class_prior=retained?NULL:dpi_pick_discovery_prior(&l->picker,&udp.flow->target,now);
+                if(class_prior&&!dpi_recipe_target_allowed(class_prior,&udp.flow->target))class_prior=NULL;
                 struct udp_trial_hint *hint=udp_hint(l,&udp.flow->target,now,false);
                 if((retained||class_prior)&&!hint)hint=udp_hint(l,&udp.flow->target,now,true);
                 unsigned busy=tcp_trials(l,now);
@@ -933,7 +941,7 @@ static int queued(void *ctx,const struct dpi_nfq_packet *q) {
                 for(unsigned i=0;i<LIVE_UDP_SAVED;++i)busy+=l->udp_saved[i].used&&l->udp_saved[i].trial;
                 if(hint&&busy<DPI_MAX_LEGS&&(!hint->last||now-hint->last>=100)){
                     struct dpi_recipe candidates[DPI_MAX_CANDIDATES];
-                    unsigned count=dpi_compose_udp(udp.flow->target.variant,NULL,candidates);
+                    unsigned count=dpi_compose_target(&udp.flow->target,NULL,DPI_STAGE_UDP,0,candidates);
                     if(retained&&hint->next==0&&dpi_backend_supported(retained,17)){
                         first_trial=*retained;retained_trial=true;++hint->next;
                     }else if(class_prior&&hint->next==0&&dpi_backend_supported(class_prior,17)){
@@ -946,7 +954,7 @@ static int queued(void *ctx,const struct dpi_nfq_packet *q) {
                     if(first_trial.id){recipe=&first_trial;hint->last=now;}
                 }
             }
-            if(!recipe||!recipe->count)return NF_ACCEPT;
+            if(!recipe||!recipe->count||!dpi_recipe_target_allowed(recipe,&udp.flow->target))return NF_ACCEPT;
             int built=dpi_udp_quic_fake(q->payload,q->length,recipe,&l->batch);
             if(!built)built=dpi_backend_build(q->payload,q->length,recipe,&l->batch);
             if(built<=0)return NF_ACCEPT;
@@ -994,14 +1002,16 @@ static int queued(void *ctx,const struct dpi_nfq_packet *q) {
             if(trials<DPI_MAX_LEGS){
                 recipe=dpi_pick_trial(&l->picker,&t,now);
                 if(!recipe){const struct dpi_recipe *candidate=dpi_pick_family_candidate(&l->picker,&t,now);
-                    if(candidate&&dpi_backend_client_supported(candidate,&packet)){
+                    if(candidate&&dpi_recipe_target_allowed(candidate,&t)&&dpi_backend_client_supported(candidate,&packet)){
                         recipe=dpi_pick_family_trial(&l->picker,&t,now);family_trial=recipe!=NULL;
                     }
                 }
             }
             if(family_trial)l->family_flow=id;
             if(recipe)target_log(family_trial?"tcp-family-first-trial":"tcp-retained-prior-trial",&t,now,recipe->id);
-        }}
+        }
+        if(recipe&&!dpi_recipe_target_allowed(recipe,&t))recipe=NULL;
+    }
     if(!probe&&recipe&&packet.proto==6&&!dpi_backend_client_supported(recipe,&packet)){
         if(name.record&&host&&host[0]){
             struct dpi_target t={.family=packet.family,.proto=6,.port=packet.dport,.path_epoch=l->monitor.path_epoch};

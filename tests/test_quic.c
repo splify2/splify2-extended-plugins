@@ -1,4 +1,5 @@
 #include "h3.h"
+#include "picker.h"
 #include "quic_session.h"
 #include "quic_transform.h"
 #include <assert.h>
@@ -174,6 +175,30 @@ static void crypto(uint32_t version, const char *path) {
                 }
             }
         }
+    struct dpi_target video={.proto=17,.variant=version==DPI_QUIC_V1?1:2,.port=443,.host="r1.googlevideo.com"};
+    struct dpi_recipe pool[DPI_MAX_CANDIDATES];
+    assert(dpi_compose_target(&video,NULL,DPI_STAGE_HANDSHAKE,0,pool)==7);
+    assert(pool[1].id==107&&pool[2].id==106);
+    static const uint8_t expected[620]={0x40};
+    for(unsigned v6=0;v6<2;++v6){
+        size_t length=udp(packet,v6!=0,b,n+sizeof(tail));memcpy(sealed,packet,length);
+        assert(dpi_quic_backend(packet,length,&pool[1],&opened,&keys,split,&batch)==1);
+        assert(batch.count==2&&!batch.drop_original&&!memcmp(sealed,packet,length));
+        for(unsigned j=0;j<2;++j){
+            const struct dpi_generated *g=&batch.packets[j];struct pkt p;
+            assert(!pkt_parse(g->data,g->length,&p));checksum(g->data,g->length);
+            assert(p.sport==50000&&p.dport==443&&p.pl_len==620&&!memcmp(p.pl,expected,620));
+            assert(g->length==batch.packets[0].length&&!memcmp(g->data,batch.packets[0].data,g->length));
+        }
+        assert(!dpi_udp_quic_fake(packet,length,&pool[1],&batch)&&!batch.count);
+        assert(dpi_quic_backend(packet,length,&pool[2],&opened,&keys,split,&batch)==1);
+        assert(batch.count==2&&!batch.drop_original);
+        struct pkt p0,p1;struct dpi_quic_header h0,h1;
+        assert(!pkt_parse(batch.packets[0].data,batch.packets[0].length,&p0));
+        assert(!pkt_parse(batch.packets[1].data,batch.packets[1].length,&p1));
+        assert(!dpi_quic_header(p0.pl,p0.pl_len,&h0)&&!dpi_quic_header(p1.pl,p1.pl_len,&h1));
+        assert(h0.dcid_len==8&&h1.dcid_len==8&&memcmp(h0.dcid,h1.dcid,8));
+    }
     /* Truncated PN is reconstructed around the receive window. */
     opened.packet_number = 257;
     opened.pn_length = 1;
@@ -323,6 +348,6 @@ int main(void) {
     varints();
     crypto(DPI_QUIC_V1, "tests/fixtures/quic-rfc9001-client.hex");
     crypto(DPI_QUIC_V2, "tests/fixtures/quic-rfc9369-client.hex");
-    puts("QUIC v1/v2 RFC vectors, AEAD, CRYPTO conservation and independent fake CIDs passed");
+    puts("QUIC v1/v2 RFC vectors, AEAD, CRYPTO conservation, default620 and independent fake CIDs passed");
     return 0;
 }

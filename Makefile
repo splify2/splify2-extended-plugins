@@ -65,7 +65,7 @@ quic-test: build/test-quic
 build/recheck-quic-probe: $(PROBE_SRC) tools/quic_probe.c $(wildcard src/*.h vendor/rfc/*.h) | build
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(PROBE_SRC) tools/quic_probe.c $(TLS_FLAGS) -o $@
 
-build/test-udp: $(LIBSRC) tests/test_udp.c $(wildcard src/*.h) | build
+build/test-udp: $(LIBSRC) tests/test_udp.c $(wildcard src/*.h vendor/zapret2/*.h) | build
 	$(CC) $(CPPFLAGS) $(CFLAGS) -D_POSIX_C_SOURCE=200809L $(LIBSRC) tests/test_udp.c $(LDFLAGS) -o $@
 udp-test: build/test-udp
 	./build/test-udp

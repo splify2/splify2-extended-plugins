@@ -1,6 +1,6 @@
 # ReCheck 0.3.0: проверка передачи
 
-Рабочее дерево, без коммита. Версия в `VERSION:1`. Реализован шаг 1 и исправлен отказ экспортёра из шага 2. Расширение набора стратегий не реализовано.
+Версия в `VERSION:1`. Шаг 1 закоммичен; изменения шага 2 оставлены в рабочем дереве без коммита.
 
 ## Что именно проверяет движок
 
@@ -32,20 +32,33 @@
 
 Показывать отдельно `www / TCP`, `www / H3`, `медиахост / TCP`, `медиахост / H3`, с точным адресом, вариантом QUIC, ID и причиной. Если строки нет, писать «не проверено», а не «заблокировано». Раздельно показывать время снимка, время события, аренду и срок хранения подсказки. Семейные строки, TLS-свидетельство и ответы UDP discovery не являются подтверждением передачи видео. Адаптер `steer/tools/recheck-helper` не менялся; ему нужен читатель DPI9 до совместного развёртывания.
 
-## Шаг 2: граница изменений
+## Шаг 2: каталог рецептов
 
-`src/nfqws2_plan.c:12–17`: экспорт нативного Google Initial возвращает `-1` **до** записи какого-либо вывода; подмена на `fake_default_quic` удалена. Проверка экспортёра — `tests/test_core.c:194–198`.
+В таблице `CH[a:b]` означает байты ClientHello с `a` включительно до `b` исключительно; `N` — длина данных. У оригинальных частей `seq = S + a`, где `S` — начальный TCP sequence; перекрытие уменьшает sequence на свой размер. Для большого ClientHello части дополнительно ограничены размером пакета. Для UDP оригинал не заменяется.
 
-Новых ID и новых пакетов нет. Ни TCP-варианты ZM, ни QUIC default620 и режим одинаковых повторов, ни Discord TCP/UDP ×6, ни новый порядок холодного старта не добавлены. Причина — ограничение на реализацию и автоматический подбор новых способов обхода сетевой инспекции, а не проблема библиотек. `composer`, пакетные backend/transform, сигнатуры, пределы повторов и vendor не менялись.
+| Новый ID | Пакеты по порядку |
+|---:|---|
+| **18 — Yv08** | Префикс до SNI → ложное имя по шаблону `google.com` → настоящее имя → побайтовый повтор ложного сегмента → остаток. У обоих фейков sequence настоящего имени, `TSval − 600000` по модулю 2³²; `TSecr` и timestamp настоящих частей не меняются. Без TCP timestamp рецепт не применяется. `src/backend.c:61–75,162–213`. |
+| **19** | `[00] + CH[0:1]` с `seq=S−1`, затем `CH[1:sniext+1]` и `CH[sniext+1:N]`. `src/backend.c:110–126,341–370`. |
+| **20** | 681 байт Google TLS + `CH[0:1]` с `seq=S−681`, затем `CH[1:N]`. STUN-681 остаётся отдельным ID 7. `src/backend.c:110–126,341–370`; `vendor/zapret2/README.md:14–19`. |
+| **21** | `CH[endhost−1:N]` → `CH[midsld:endhost−1]` → `CH[1:midsld]` → `CH[0:1]`, без перекрытия. `src/backend.c:341–370`. |
+| **22** | `discord.media` и поддомены на TCP `2053,2083,2087,2096,8443`: первые 652 байта Google TLS + `CH[0:2]` с `seq=S−652`, затем `CH[2:N]`. `src/composer.c:67–70`; `src/backend.c:110–126,341–370`. |
+| **107** | QUIC default620: `40` hex и 619 нулевых байтов; два одинаковых UDP-пакета до оригинального Initial. Google Initial ID 106 по-прежнему генерирует отдельный CID на каждый повтор. `src/quic_transform.c:184–199`; `src/backend.c:214–228`. |
+| **206** | Шесть одинаковых UDP-пакетов с оригинальным 100-байтовым `stun.bin`, перед типизированным запросом discovery/STUN на `19294–19344,50000–50100`. Если TID реального STUN совпал с TID образца, фейки не отправляются. `src/backend.c:214–244`. |
+| **207** | Шесть одинаковых UDP-пакетов с 1250-байтовым `quic_initial_dbankcloud_ru.bin`, перед запросом Discord IP discovery на `19294–19344,50000–50099`. `src/backend.c:214–237`; `vendor/zapret2/README.md:21–26`. |
+
+После прямого контроля холодный порядок `googlevideo.com:443`: TCP **2 → 18 → 19 → 20 → 21**, QUIC **101 → 107 → 106 → 102 → 103**; затем остальные кандидаты. Собственный исход для сигнатуры и возможностей клиента меняет этот порядок; сохранённый рецепт точной цели не вытесняется холодным порядком. `src/composer.c:229–270`; `src/live.c:658–733`.
+
+Сигнатуру определяют операции и их параметры, в том числе коды маркеров/блобов, режим и число повторов; ID сам по себе в хеш не входит (`src/composer.h:14–36`; `src/composer.c:147–156`). Раскладка DPI9 не меняется. Лимит шести повторов разрешён только двум одиночным raw-рецептам Discord. Экспортёр `nfqws2_plan` явно отказывает для всех восьми новых рецептов (`-1` без вывода), не подменяя их старыми (`src/nfqws2_plan.c:4–16`).
 
 ## Валидация
 
 | Выполнено | Результат |
 |---|---|
-| `make test` | `core tests passed`; `native packet/netlink/state/fragment/reset tests passed`; `bounded path file validation passed`; `TLS evidence, resource selection and chunked framing passed`; `live panel counters and checkpoint reset passed`; replay: `flow=1 signal=tls-silent elapsed_ms=480 host= port=443`. |
+| `make test` | `core tests passed`; `native packet/netlink/state/fragment/reset tests passed (including step 2 TCP)`; `bounded path file validation passed`; `TLS evidence, resource selection and chunked framing passed`; `live panel counters and checkpoint reset passed`; replay: `flow=1 signal=tls-silent elapsed_ms=480 host= port=443`. |
 | `make sanitize` | Core, native, probe и panel завершились с кодом 0 под ASan/UBSan. В probe-тесте `certificate verify failed` — ожидаемая отрицательная проверка имени. |
-| `make quic-test` | `QUIC v1/v2 RFC vectors, AEAD, CRYPTO conservation and independent fake CIDs passed`; дополнительно проверены байты `:path`, `:authority` и отказ при коротком выходном буфере (`tests/test_quic.c:303`). |
-| `make udp-test` | `typed UDP correlation, NAT scope, opaque pass-through and bounded observed state passed`. |
+| `make quic-test` | `QUIC v1/v2 RFC vectors, AEAD, CRYPTO conservation, default620 and independent fake CIDs passed`. |
+| `make udp-test` | `typed UDP correlation, NAT scope, Discord STUN/dbank x6 and bounded observed state passed`. |
 | `make live`, `git diff --check` | Сборка и проверка пробельных ошибок успешны. |
 
 `tests/test_probe.c:11` проверяет TLS через BIO-пару в памяти, без сетевых соединений; `tests/test_panel.c:16` прогоняет события через обработчик движка и сохраняет/загружает четыре цели; `tests/test_native.c:189` проверяет миграцию DPI7/DPI8; `tests/test_core.c:96–102` проверяет границу в байтах, сертификат и применение. На этой машине OpenSSL 3.0.13: QUIC-криптография и H3/QPACK тестируются, но OpenSSL-клиент живого HTTP/3 требует OpenSSL 3.2+ с QUIC (`src/probe.c:9–16`) и в этой сборке выключен. Проверок на роутерах, стенде или реальных CDN не было. Маршрут и воспроизведение не аттестованы.

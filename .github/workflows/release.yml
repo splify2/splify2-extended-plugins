@@ -4,8 +4,8 @@ name: Выпуск
 # индекс репозитория — ветка gh-pages этого же репозитория (https://splify2.github.io/splify2-extended-plugins/, его
 # подключает пакет splify2: files/etc/steer/plugins/repos.d/splify2-extended-plugins.json).
 #
-#   tgws      — программа из дерева ядра steer (STEER_REF), по архиву на каждую из 10 архитектур build/arches.sh;
-#   recheck   — движок steer-dpi-live из закрытого репозитория recheck (секрет RECHECK_TOKEN), те же 10 архитектур;
+#   tgws      — программа из дерева ядра steer (STEER_REF), по архиву на каждую из архитектур build/arches.sh;
+#   recheck   — движок steer-dpi-live из закрытого репозитория recheck (секрет RECHECK_TOKEN), 10 архитектур прежнего выпуска;
 #   warpbox-ui — без машинного кода, один архив -all.
 #
 # Секреты: S2P_KEY_PLUGINS (подпись архивов), S2P_KEY_INDEX (подпись индекса), RECHECK_TOKEN (чтение xyzmean/recheck).
@@ -14,13 +14,13 @@ on:
   workflow_dispatch:
     inputs:
       steer_ref:
-        description: 'Тег или ветка splify2/steer, из которой собирается tgws (например v2.1.0)'
+        description: 'Тег или ветка splify2/steer, для tgws и ReCheck (для ReCheck — 2.4 с plugins/recheck)'
         required: true
         type: string
       recheck_ref:
         description: 'Ветка или тег xyzmean/recheck для движка recheck'
         required: false
-        default: 'codex/router-dpi-core'
+        default: 'steer-plugin'
         type: string
       plugins:
         description: 'Какие плагины выпустить (через пробел); пусто — все'
@@ -41,6 +41,7 @@ jobs:
     outputs:
       arches: ${{ steps.arches.outputs.list }}
       recheck: ${{ steps.want.outputs.recheck }}
+      recheck_arches: ${{ steps.arches.outputs.recheck }}
     steps:
       # Движок recheck собирается из закрытого репозитория, и только когда recheck входит в выпускаемое (пустой
       # список — все плагины): выпуск остальных плагинов не должен зависеть от токена к чужому для него коду.
@@ -64,17 +65,29 @@ jobs:
           [ "$WANT_RECHECK" != true ] || [ -n "$RECHECK_TOKEN" ] || miss="$miss RECHECK_TOKEN"
           [ -z "$miss" ] || { echo "::error::нет секретов:$miss — архивы и индекс подписываются только ключами splify2"; exit 1; }
       - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
         with:
           repository: splify2/steer
           ref: ${{ inputs.steer_ref }}
-          sparse-checkout: build/arches.sh
+          path: steer
+          sparse-checkout: build
       # Архитектуры — из build/arches.sh ядра той же версии, а не списком здесь.
       - id: arches
+        env:
+          WANT_RECHECK: ${{ steps.want.outputs.recheck }}
         run: |
           set -eu
-          l=$(sed -n '/^ISAS="/,/^"$/p' build/arches.sh | grep '^[a-z0-9_.-]*:' | cut -d: -f1 |
-              python3 -c 'import json,sys; print(json.dumps(sys.stdin.read().split()))')
-          echo "list=$l" >> "$GITHUB_OUTPUT"
+          . steer/build/arches.sh
+          . plugins/recheck/steer.src
+          python3 - "$ISAS" "$RECHECK_ARCHES" >> "$GITHUB_OUTPUT" <<'PYTHON'
+          import json, os, sys
+          core = [row.split(':')[0] for row in sys.argv[1].split()]
+          release = sys.argv[2].split()
+          print('list=' + json.dumps(core))
+          print('recheck=' + json.dumps([a for a in core if a in release]))
+          if not core or (os.environ['WANT_RECHECK'] == 'true' and set(release) - set(core)):
+              sys.exit('В build/arches.sh не найдены цели выпуска')
+          PYTHON
 
   tgws:
     needs: secrets
@@ -114,35 +127,53 @@ jobs:
     strategy:
       fail-fast: true
       matrix:
-        arch: ${{ fromJSON(needs.secrets.outputs.arches) }}
+        arch: ${{ fromJSON(needs.secrets.outputs.recheck_arches) }}
     steps:
+      - uses: actions/checkout@v4
       - uses: actions/checkout@v4
         with:
           repository: xyzmean/recheck
           ref: ${{ inputs.recheck_ref }}
           token: ${{ secrets.RECHECK_TOKEN }}
-          path: recheck
+          persist-credentials: false
+          path: engine
       - uses: actions/checkout@v4
         with:
           repository: splify2/steer
           ref: ${{ inputs.steer_ref }}
           path: steer
-      - name: Движок recheck под ${{ matrix.arch }}
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.22'
+          cache: false
+      - name: Собрать ReCheck под ${{ matrix.arch }}
         env:
-          RECHECK_ARCH: ${{ matrix.arch }}
+          STEER_ARCH: ${{ matrix.arch }}
+          SDK_REF: ${{ vars.PLUGIN_SDK_REF || 'main' }}
         run: |
           set -eu
-          # Образ сборщика ядра (zig, цели build/arches.sh) — основа образа recheck.
-          docker build -q -t steer-builder:wolfssl steer/build >/dev/null
-          STEER_DIR="$GITHUB_WORKSPACE/steer" sh recheck/build.sh
-          e="recheck/build/$RECHECK_ARCH/steer-dpi-live"
-          [ -x "$e" ] || { echo "::error::движок recheck под $RECHECK_ARCH не собран"; exit 1; }
-          mkdir -p "$RUNNER_TEMP/out/$RECHECK_ARCH"
-          cp "$e" "$RUNNER_TEMP/out/$RECHECK_ARCH/steer-dpi-live"
+          sdk="$RUNNER_TEMP/plugin-sdk"
+          git clone -q --depth 1 --branch "$SDK_REF" https://github.com/splify2/plugin-sdk "$sdk"
+          (cd "$sdk" && sh build.sh)
+          docker build -q -t steer-builder:wolfssl steer/build
+          STEER_DIR="$PWD/steer" RECHECK_SRC="$PWD/engine" S2P="$sdk/bin/s2p" \
+            S2P_OUT_DIR="$RUNNER_TEMP/dist" sh plugins/build.sh recheck
+          . plugins/recheck/steer.src
+          python3 tests/recheck-package.py "steer/$STEER_PATH" "$(cat engine/VERSION)" "$STEER_ARCH" "$RUNNER_TEMP"/dist/recheck-*.s2p
+      - name: Подписать архив ключом plugins
+        env:
+          S2P_KEY_PLUGINS: ${{ secrets.S2P_KEY_PLUGINS }}
+        run: |
+          set -eu
+          umask 077
+          key=$(mktemp); trap 'rm -f "$key"' EXIT
+          printf '%s\n' "$S2P_KEY_PLUGINS" > "$key"
+          "$RUNNER_TEMP/plugin-sdk/bin/s2p" sign "$RUNNER_TEMP"/dist/recheck-*.s2p --key "$key"
       - uses: actions/upload-artifact@v4
         with:
           name: recheck-${{ matrix.arch }}
-          path: ${{ runner.temp }}/out
+          path: ${{ runner.temp }}/dist/*.s2p
+          if-no-files-found: error
           retention-days: 3
 
   release:
@@ -171,10 +202,11 @@ jobs:
           merge-multiple: true
           path: ${{ runner.temp }}/steer-libs
       - uses: actions/download-artifact@v4
+        if: needs.secrets.outputs.recheck == 'true'
         with:
           pattern: recheck-*
           merge-multiple: true
-          path: ${{ runner.temp }}/engines
+          path: ${{ runner.temp }}/dist
 
       - name: SDK и ключи
         env:
@@ -214,20 +246,30 @@ jobs:
           # Интерфейс warpbox-ui собирает s2p build (npm run build); @splify2/plugin-api — из SDK, пока не опубликован.
           ( cd plugins/warpbox-ui && npm install --no-save --no-audit --no-fund "$PLUGIN_SDK/packages/plugin-api" \
               preact@^10.29.7 vite@^7 typescript@~6.0.2 esbuild )
-          # Каталога движков нет, когда recheck не выпускается.
-          mkdir -p "$RUNNER_TEMP/steer-libs" "$RUNNER_TEMP/engines"
-          find "$RUNNER_TEMP/steer-libs" "$RUNNER_TEMP/engines" -type f -exec chmod 0755 {} +
           out="$RUNNER_TEMP/dist"
-          # shellcheck disable=SC2086
-          S2P_KEY="$S2P_KEYS/plugins.sec" S2P_OUT_DIR="$out" STEER_DIR="$GITHUB_WORKSPACE/.steer" \
-            STEER_LIBS="$RUNNER_TEMP/steer-libs" RECHECK_ENGINE_DIR="$RUNNER_TEMP/engines" \
-            sh plugins/build.sh $INPUT_PLUGINS
-          # По архиву на архитектуру у tgws и recheck — столько, сколько архитектур в build/arches.sh ядра.
-          n=$(sed -n '/^ISAS="/,/^"$/p' .steer/build/arches.sh | grep -c '^[a-z0-9_.-]*:')
-          for id in tgws recheck; do
-            case " ${INPUT_PLUGINS:-tgws recheck} " in *" $id "*) ;; *) continue ;; esac
-            c=$(find "$out" -name "$id-*.s2p" | wc -l)
-            [ "$c" -eq "$n" ] || { echo "::error::архивов $id $c, а архитектур $n"; ls -la "$out"; exit 1; }
+          export S2P_KEY="$S2P_KEYS/plugins.sec" S2P_OUT_DIR="$out" STEER_DIR="$GITHUB_WORKSPACE/.steer" STEER_LIBS="$RUNNER_TEMP/steer-libs"
+          find "$STEER_LIBS" -type f -exec chmod 0755 {} +
+          set -f
+          set -- $INPUT_PLUGINS
+          set +f
+          if [ "$#" -eq 0 ]; then
+            for manifest in plugins/*/plugin.json plugins/*/steer.src; do
+              dir=${manifest%/*}; set -- "$@" "${dir##*/}"
+            done
+          fi
+          . plugins/recheck/steer.src
+          . "$STEER_DIR/build/arches.sh"
+          for id do
+            if [ "$id" != recheck ]; then sh plugins/build.sh "$id"; fi
+            case "$id" in
+              tgws) arches=$(printf '%s\n' "$ISAS" | cut -d: -f1);;
+              recheck) arches=$RECHECK_ARCHES;;
+              *) continue;;
+            esac
+            for arch in $arches; do
+              files=("$out/$id-"*"-$arch.s2p")
+              [ "${#files[@]}" = 1 ] && [ -f "${files[0]}" ] || { echo "::error::нет единственного архива $id/$arch"; exit 1; }
+            done
           done
           for f in "$out"/*.s2p; do s2p verify "$f" --pub "$S2P_KEYS/plugins.pub" >/dev/null || {
             echo "::error::$f не подписан ключом plugins"; exit 1; }; done
@@ -244,7 +286,7 @@ jobs:
           body: |
             Плагины splify2-extended-plugins. Ставятся из вкладки «Плагины» splify2 (репозиторий
             splify2-extended-plugins подключён по умолчанию) или `steer plugin install <id>`.
-            tgws собран из splify2/steer ${{ inputs.steer_ref }}.
+            Дерево steer: ${{ inputs.steer_ref }}. Ревизия движка ReCheck (если выбран): ${{ inputs.recheck_ref }}.
 
       - name: Индекс репозитория (gh-pages)
         env:

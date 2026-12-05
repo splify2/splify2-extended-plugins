@@ -6,8 +6,9 @@
 #   sh plugins/build.sh recheck               один плагин
 #
 # s2p ищется в PATH, затем в $PLUGIN_SDK/bin; если его нет, собирается из исходников SDK (`sh build.sh`, Go 1.21+).
-# recheck несёт закрытый движок по архитектурам: его .s2p собирает tools/build-recheck.sh (RECHECK_ENGINE_DIR — каталог
-# build репозитория recheck); без RECHECK_ENGINE_DIR здесь для него только lint.
+# Для ReCheck нужны STEER_DIR и RECHECK_SRC; STEER_ARCH ограничивает сборку одной целью.
+# Можно упаковать уже собранный движок ядра, указав дерево той же ревизии
+# в RECHECK_SRC для VERSION и лицензий и передав RECHECK_ENGINE (только с STEER_ARCH).
 #
 # Плагин с файлом steer.src вместо plugin.json (tgws — мост Telegram) держит исходник в дереве ядра steer
 # (STEER_PATH в steer.src): программа на C стоит на TLS и стороне плагина в API ядра (src/plugkit), и собирает
@@ -19,7 +20,8 @@
 set -eu
 HERE="$(cd "$(dirname "$0")" && pwd)"
 SDK="${PLUGIN_SDK:-$HERE/../../splicicd/plugin-sdk}"
-if command -v s2p >/dev/null 2>&1; then S2P="$(command -v s2p)"
+if [ -n "${S2P:-}" ]; then :
+elif command -v s2p >/dev/null 2>&1; then S2P="$(command -v s2p)"
 elif [ -x "$SDK/bin/s2p" ]; then S2P="$SDK/bin/s2p"
 elif [ -f "$SDK/build.sh" ]; then
     (cd "$SDK" && S2P_OUT="${TMPDIR:-/tmp}/s2p-bin.$$" sh build.sh >/dev/null) || exit 1
@@ -60,14 +62,13 @@ from_steer() {  # ID
 }
 [ $# -gt 0 ] || set -- $(cd "$HERE" && for d in */; do { [ -f "$d/plugin.json" ] || [ -f "$d/steer.src" ]; } && echo "${d%/}"; done)
 for id in "$@"; do
+    if [ "$id" = recheck ]; then
+        STEER_DIR="$STEER_DIR" S2P="$S2P" S2P_OUT_DIR="$OUT" sh "$HERE/../tools/build-recheck.sh"
+        continue
+    fi
     if [ -f "$HERE/$id/steer.src" ]; then from_steer "$id"; continue; fi
     # --official: плагины репозитория пользуются платформой только через её API (splify2-api, раздел 9).
     "$S2P" lint --official "$HERE/$id"
-    if [ "$id" = recheck ]; then
-        [ -n "${RECHECK_ENGINE_DIR:-}" ] || { echo "recheck: нет RECHECK_ENGINE_DIR — собрана только проверка"; continue; }
-        PLUGIN_SDK="$SDK" S2P_OUT_DIR="$OUT" sh "$HERE/../tools/build-recheck.sh"
-        continue
-    fi
     if [ -n "${S2P_KEY:-}" ]; then "$S2P" build "$HERE/$id" --key "$S2P_KEY" -o "$OUT"
     else "$S2P" build "$HERE/$id" --unsigned -o "$OUT"; fi
 done

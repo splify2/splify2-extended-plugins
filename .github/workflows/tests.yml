@@ -1,8 +1,6 @@
 name: Стенды
 
-# Стенды на каждый push: lint --official и тест совместимости SDK каждого плагина, стенд recheck под настоящим демоном
-# steer (tests/recheckmatch.sh), стенды warpbox-ui (логика и методы на заглушке хоста splify2-api), lint манифеста tgws
-# из дерева steer. Ветки SDK и steer — переменные PLUGIN_SDK_REF и STEER_REF.
+# Открытые проверки не требуют исходников движка и ключей выпуска.
 on:
   push:
   pull_request:
@@ -27,17 +25,15 @@ jobs:
       - name: SDK плагинов и ядро steer
         env:
           SDK_REF: ${{ vars.PLUGIN_SDK_REF || 'main' }}
-          STEER_REF: ${{ vars.STEER_REF || 'main' }}
+          STEER_REF: ${{ vars.STEER_REF || 'v2.4.0' }}
         run: |
           set -eu
-          sudo apt-get install -y -qq nftables >/dev/null
           git clone -q --depth 1 --branch "$SDK_REF" https://github.com/splify2/plugin-sdk "$RUNNER_TEMP/plugin-sdk"
           ( cd "$RUNNER_TEMP/plugin-sdk" && sh build.sh )
           # Пакет @splify2/plugin-api интерфейсы плагинов берут из SDK (пока он не опубликован в npm), а его dist
           # в репозитории нет — собирается здесь, иначе сборка интерфейса падает на «Cannot find module …/dist/vite.js».
           ( cd "$RUNNER_TEMP/plugin-sdk/packages/plugin-api" && npm install --no-audit --no-fund >/dev/null && npm run build >/dev/null )
           git clone -q --depth 1 --branch "$STEER_REF" https://github.com/splify2/steer "$RUNNER_TEMP/steer"
-          make -C "$RUNNER_TEMP/steer" all
           {
             echo "PLUGIN_SDK=$RUNNER_TEMP/plugin-sdk"
             echo "STEER_DIR=$RUNNER_TEMP/steer"
@@ -50,11 +46,14 @@ jobs:
           # иначе шаг падал на «vite: not found».
           ( cd plugins/warpbox-ui && npm install --no-save --no-audit --no-fund "$PLUGIN_SDK/packages/plugin-api" \
               preact@^10.29.7 vite@^7 typescript@~6.0.2 esbuild )
-          # recheck без движка — только lint (его движок собирается в выпуске), tgws — lint манифеста из дерева steer.
-          sh plugins/build.sh recheck warpbox-ui desktop-api
-          d="$RUNNER_TEMP/tgws"; cp -R "$STEER_DIR/plugins/tgws" "$d"
-          sed -i "s/\"@VERSION@\"/\"$(cat "$STEER_DIR/VERSION")\"/" "$d/plugin.json"
-          s2p lint --official --schema-only "$d"   # программы bin/tgws здесь нет: она из сборки steer
+          sh plugins/build.sh warpbox-ui desktop-api
+          for id in recheck tgws; do
+            . "plugins/$id/steer.src"
+            d="$RUNNER_TEMP/$id"; cp -R "$STEER_DIR/$STEER_PATH" "$d"
+            # Для проверки схемы не нужны приватные VERSION и движок.
+            sed -i 's/"@VERSION@"/"0.0.0"/' "$d/plugin.json"
+            s2p lint --official --schema-only "$d"
+          done
       - name: warpbox-ui
         working-directory: plugins/warpbox-ui
         run: |
@@ -63,5 +62,5 @@ jobs:
           npm run check
           npm test
           PLUGIN_SDK="$PLUGIN_SDK" sh tests/rpc.sh
-      - name: recheck
-        run: STEER="$STEER_DIR/build/steer" sh tests/recheckmatch.sh
+      - name: Тесты адаптера ReCheck из дерева steer
+        run: go test "$STEER_DIR"/tools/recheck-helper/*.go

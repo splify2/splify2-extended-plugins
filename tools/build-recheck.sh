@@ -1,38 +1,53 @@
 #!/bin/sh
-# Сборка плагина recheck в .s2p по архитектурам. Движок steer-dpi-live — закрытая программа из репозитория recheck:
-# его собирает `sh build.sh` там (статически, musl и OpenSSL), сюда он приезжает готовым файлом.
-#
-#   RECHECK_ENGINE_DIR=<recheck>/build sh tools/build-recheck.sh              без подписи, в plugins/dist
-#   S2P_KEY=ключ.sec RECHECK_ENGINE_DIR=… sh tools/build-recheck.sh           с подписью
-#   RECHECK_ARCH=x86_64 …                                                     одна архитектура
-#
-# Каталог движков — <каталог>/<архитектура>/steer-dpi-live. В архиве ничего лишнего: манифест, скрипты, правила nft,
-# словари, лицензии и движок нужной архитектуры. Исходник плагина остаётся без движка: `s2p lint --official plugins/recheck`
-# и стенды (tests/recheckmatch.sh) его не требуют.
+# Этап RECHECK_SRC ядра, отдельно от семени. Исходные деревья только для чтения.
 set -eu
-HERE="$(cd "$(dirname "$0")" && pwd)"
-REPO="$(cd "$HERE/.." && pwd)"
-SDK="${PLUGIN_SDK:-$REPO/../../splicicd/plugin-sdk}"
-if command -v s2p >/dev/null 2>&1; then S2P="$(command -v s2p)"
-elif [ -x "$SDK/bin/s2p" ]; then S2P="$SDK/bin/s2p"
-else echo "нет инструмента s2p: положите его в PATH или задайте PLUGIN_SDK (каталог plugin-sdk)" >&2; exit 1; fi
-ENGINES="${RECHECK_ENGINE_DIR:?нужен RECHECK_ENGINE_DIR — каталог с <архитектура>/steer-dpi-live из репозитория recheck}"
-OUT="${S2P_OUT_DIR:-$REPO/plugins/dist}"
-mkdir -p "$OUT"
-ARCHES="${RECHECK_ARCH:-$(python3 -c 'import json,sys; print(" ".join(json.load(open(sys.argv[1]))["arch"]))' "$REPO/plugins/recheck/plugin.json")}"
-stage="$(mktemp -d)"
-trap 'rm -rf "$stage"' EXIT
-for arch in $ARCHES; do
-    eng="$ENGINES/$arch/steer-dpi-live"
-    [ -x "$eng" ] || { echo "нет движка для $arch: $eng (в репозитории recheck: RECHECK_ARCH=$arch sh build.sh)" >&2; exit 1; }
-    rm -rf "$stage/recheck"
-    cp -r "$REPO/plugins/recheck" "$stage/recheck"
-    # Интерфейс панели (ui-src) собирает `s2p build` командой из s2p.json: зависимости npm — из каталога плагина.
-    rm -rf "$stage/recheck/node_modules" "$stage/recheck/ui"
-    [ -d "$REPO/plugins/recheck/node_modules" ] && ln -s "$(readlink -f "$REPO/plugins/recheck/node_modules")" "$stage/recheck/node_modules"
-    cp "$eng" "$stage/recheck/bin/steer-dpi-live"
-    chmod 0755 "$stage/recheck/bin/steer-dpi-live"
-    "$S2P" lint --official "$stage/recheck"
-    if [ -n "${S2P_KEY:-}" ]; then "$S2P" build "$stage/recheck" --arch "$arch" --key "$S2P_KEY" -o "$OUT"
-    else "$S2P" build "$stage/recheck" --arch "$arch" --unsigned -o "$OUT"; fi
+here=$(cd "$(dirname "$0")" && pwd)
+. "$here/../plugins/recheck/steer.src"
+. "$STEER_DIR/build/arches.sh"
+src=$(cd "${RECHECK_SRC:?укажите дерево движка (ветка steer-plugin)}" && pwd)
+plugin=$STEER_DIR/$STEER_PATH
+helper=$STEER_DIR/tools/recheck-helper
+version=$(cat "$src/VERSION")
+case "$version" in ''|*[!0-9.]*) echo 'Некорректная VERSION движка' >&2; exit 1;; esac
+if [ -n "${RECHECK_ENGINE:-}" ]; then : "${STEER_ARCH:?готовый движок можно использовать только для одной цели}"; fi
+work=$(mktemp -d); trap 'rm -rf "$work"' EXIT
+for arch in ${STEER_ARCH:-$RECHECK_ARCHES}; do
+    case " $RECHECK_ARCHES " in *" $arch "*) ;; *) echo "Нет цели ReCheck: $arch" >&2; exit 1;; esac
+    spec=$(printf '%s\n' "$ISAS" | grep "^$arch:") || { echo "Нет $arch в build/arches.sh" >&2; exit 1; }
+    rest=${spec#*:}; target=${rest%%:*}; cpu=${rest#*:}
+    case "$target" in
+        x86_64-*) goarch=amd64;; aarch64-*) goarch=arm64;;
+        arm-*) goarch=arm;; mipsel-*) goarch=mipsle;; mips-*) goarch=mips;; *) exit 1;;
+    esac
+    stage=$work/$arch; mkdir -p "$stage/bin" "$stage/licenses"
+    cp -R "$plugin/." "$stage/"
+    # s2p допускает --arch только из plugin.json. В архиве заявляем ровно ABI его файлов.
+    python3 - "$stage/plugin.json" "$version" "$arch" <<'PY'
+import json, pathlib, sys
+p = pathlib.Path(sys.argv[1]); m = json.loads(p.read_text())
+if m['version'] == '@VERSION@':
+    m['version'] = sys.argv[2]
+m['arch'] = [sys.argv[3]]
+p.write_text(json.dumps(m, ensure_ascii=False, indent=2) + '\n')
+PY
+    if [ -n "${RECHECK_ENGINE:-}" ]; then cp "$RECHECK_ENGINE" "$stage/bin/steer-dpi-live"
+    else
+        sh "$here/recheck-engine.sh" "$src" "$stage/bin" "$target" "$cpu" "$(interp_of "$target" "$cpu")"
+    fi
+    engine=$stage/bin/steer-dpi-live
+    readelf -d "$engine" > "$work/dynamic"
+    for lib in libssl.so.3 libcrypto.so.3; do grep -Fq "[$lib]" "$work/dynamic" || { echo "Нет зависимости $lib" >&2; exit 1; }; done
+    readelf -lW "$engine" | grep -Fq "$(interp_of "$target" "$cpu")]" || { echo "Неверный загрузчик: $arch" >&2; exit 1; }
+    grep -aFq -- '--panel-fd3' "$engine" || { echo 'Движок не поддерживает команды панели; проверьте recheck_ref' >&2; exit 1; }
+    # ARM OpenWrt имеет как soft-, так и hard-float цели; не исполняем VFP на soft-float.
+    case "$target" in *musleabi) goarm=7,softfloat;; *) goarm=7;; esac
+    CGO_ENABLED=0 GOOS=linux GOARCH=$goarch GOARM=$goarm GOMIPS=softfloat go build -trimpath -ldflags='-s -w' \
+        -o "$stage/bin/adapter" "$helper/main.go" "$helper/panel.go"
+    cp "$(go env GOROOT)/LICENSE" "$stage/licenses/go-BSD.txt"
+    cp "$src/integration/steer/COPYING" "$stage/licenses/adapter-GPL-3.0.txt"
+    (cd "$src" && find vendor -type f \( -iname 'license*' -o -iname 'notice*' -o -name COPYING \) \
+        -exec cp --parents -t "$stage/licenses/" '{}' +)
+    "$S2P" lint --official --arch "$arch" "$stage"
+    if [ -n "${S2P_KEY:-}" ]; then set -- --key "$S2P_KEY"; else set -- --unsigned; fi
+    "$S2P" build "$stage" --arch "$arch" "$@" -o "$S2P_OUT_DIR"
 done

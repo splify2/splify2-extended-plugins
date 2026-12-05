@@ -2,17 +2,74 @@
 #include <assert.h>
 #include <stdio.h>
 #include <string.h>
+/* Два конца TLS в BIO-паре. Нет сетевых сокетов, файлов с ключами или внешнего CA. */
+struct observed { bool done;struct dpi_probe_result result; };
+static void observe(void *ctx,const struct dpi_leg *leg,const struct dpi_probe_result *r,bool final,uint64_t now){
+    (void)leg;(void)now;
+    if(final){struct observed *o=ctx;o->done=true;o->result=*r;}
+}
+static void tls_cases(void){
+    SSL_CTX *server=SSL_CTX_new(TLS_server_method()),*client=SSL_CTX_new(TLS_client_method());assert(server&&client);
+    EVP_PKEY_CTX *gen=EVP_PKEY_CTX_new_id(EVP_PKEY_EC,NULL);EVP_PKEY *key=NULL;
+    assert(gen&&EVP_PKEY_keygen_init(gen)>0&&EVP_PKEY_CTX_set_ec_paramgen_curve_nid(gen,NID_X9_62_prime256v1)>0&&EVP_PKEY_keygen(gen,&key)>0);
+    X509 *cert=X509_new();assert(cert&&X509_set_version(cert,2)&&ASN1_INTEGER_set(X509_get_serialNumber(cert),1));
+    assert(X509_gmtime_adj(X509_getm_notBefore(cert),-60)&&X509_gmtime_adj(X509_getm_notAfter(cert),3600));
+    X509_NAME *subject=X509_get_subject_name(cert);
+    assert(X509_NAME_add_entry_by_txt(subject,"CN",MBSTRING_ASC,(const unsigned char *)"rr.googlevideo.com",-1,-1,0));
+    assert(X509_set_issuer_name(cert,subject)&&X509_set_pubkey(cert,key)&&X509_sign(cert,key,EVP_sha256())>0);
+    assert(SSL_CTX_use_certificate(server,cert)&&SSL_CTX_use_PrivateKey(server,key));
+    SSL_CTX_set_verify(client,SSL_VERIFY_PEER,NULL);assert(X509_STORE_add_cert(SSL_CTX_get_cert_store(client),cert));
+    const char *replies[]={NULL,NULL,"HTTP/1.1 403 Forbidden\r\n\r\n","HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nabc","HTTP/1.1 206 Partial Content\r\nContent-Length: 3\r\n\r\nabc"};
+    for(unsigned i=0;i<sizeof(replies)/sizeof(*replies);++i){
+        struct dpi_probes ps={0};struct dpi_probe *p=&ps.legs[0];struct observed o={0};
+        p->fd=-1;p->stage=DPI_PROBE_TLS;p->leg.target.proto=6;p->leg.deadline_ms=1000;
+        p->tls=SSL_new(client);SSL *peer=SSL_new(server);BIO *a=NULL,*b=NULL;
+        assert(peer&&p->tls&&BIO_new_bio_pair(&a,0,&b,0)==1);
+        SSL_set_bio(p->tls,a,a);SSL_set_bio(peer,b,b);SSL_set_accept_state(peer);
+        assert(SSL_set1_host(p->tls,i==1?"wrong.test":"rr.googlevideo.com"));
+        if(replies[i]){strcpy(p->request,"GET /fixture HTTP/1.1\r\n\r\n");p->request_length=strlen(p->request);}
+        bool sent=false;
+        for(unsigned tick=1;tick<100&&!o.done;++tick){
+            dpi_probe_step(&ps,0,POLLIN|POLLOUT,tick,observe,&o);
+            if(o.done)break;
+            if(!SSL_is_init_finished(peer))(void)SSL_accept(peer);
+            if(replies[i]&&SSL_is_init_finished(peer)&&!sent){char buf[256];int n=SSL_read(peer,buf,sizeof(buf));
+                if(n>0){assert((size_t)n==p->request_length&&!memcmp(buf,p->request,(size_t)n));
+                    assert(SSL_write(peer,replies[i],(int)strlen(replies[i]))==(int)strlen(replies[i]));
+                    (void)SSL_shutdown(peer);sent=true;}}
+        }
+        assert(o.done);const struct dpi_probe_result *r=&o.result;
+        if(i==1){assert(r->failure==DPI_PROBE_FAILURE_CERTIFICATE&&!r->handshake_only&&!r->certificate_ok);}
+        else if(i==0){assert(r->certificate_ok&&r->handshake_only&&!r->body_complete&&!r->exchange_ok&&!r->status);}
+        else{assert(sent&&r->certificate_ok&&!r->failure&&!r->handshake_only&&r->tls_exchange_ok);
+            assert(r->status==(i==2?403:i==5?206:200)&&r->body_complete==(i>2)&&r->exchange_ok==(i>2));
+            assert(r->unique_bytes==(i>=4?3u:0u));}
+        SSL_free(peer);
+    }
+    X509_free(cert);EVP_PKEY_free(key);EVP_PKEY_CTX_free(gen);SSL_CTX_free(client);SSL_CTX_free(server);
+}
 int main(void) {
+ tls_cases();
  struct dpi_probes resources={0};
- const char *invalid[]={"http://dpi.test/file","https://user:pass@dpi.test/file","https://dpi.test/\r\nInjected: yes","https://*.test/file","https://dpi.test:0/file","https://dpi.test:65536/file","https://dpi.test/file#fragment"};
+ const char *invalid[]={"http://dpi.test/file","https://user:pass@dpi.test/file","https://dpi.test/\r\nInjected: yes","https://*.test/file","https://dpi.test:0/file","https://dpi.test:65536/file","https://dpi.test/file#fragment","https://dpi.test/file?sig=secret","https://dpi.test/videoplayback/signature/secret"};
  for(unsigned i=0;i<sizeof(invalid)/sizeof(*invalid);++i)assert(dpi_probe_resource_add(&resources,invalid[i])<0&&!resources.resource_count);
  assert(!dpi_probe_resource_add(&resources,"https://DPI.test:8443/file%20name"));
  assert(!strcmp(resources.resources[0].host,"dpi.test")&&!strcmp(resources.resources[0].path,"/file%20name")&&resources.resources[0].port==8443);
  struct dpi_target target={.proto=6,.port=8443};strcpy(target.host,"dpi.test");
  assert(dpi_probe_resource_known(&resources,&target));target.port=443;assert(!dpi_probe_resource_known(&resources,&target));
  target.port=8443;target.proto=17;assert(!dpi_probe_resource_known(&resources,&target));
+ target.variant=1;assert(dpi_probe_resource_known(&resources,&target)&&!strcmp(dpi_probe_path(&resources,&target),"/file%20name"));
+ target.variant=2;assert(dpi_probe_resource_known(&resources,&target));
+ target.variant=3;assert(!dpi_probe_resource_known(&resources,&target));
+ target.variant=1;strcpy(target.host,"notgooglevideo.com");assert(!strcmp(dpi_probe_path(&resources,&target),"/"));
+ strcpy(target.host,"rr.googlevideo.com.");assert(!dpi_probe_path(&resources,&target));
+ strcpy(target.host,"rr.googlevideo.com");assert(!dpi_probe_path(&resources,&target));
+ target.proto=6;target.variant=0;assert(!dpi_probe_path(&resources,&target));
  assert(dpi_probe_resource_add(&resources,"https://dpi.test:8443/other")<0);
- assert(!dpi_probe_resource_add(&resources,"https://one.test/file"));
+ assert(!dpi_probe_resource_add(&resources,"https://rr.googlevideo.com:8443/file"));
+ assert(!strcmp(dpi_probe_path(&resources,&target),"/file"));target.proto=17;target.variant=1;
+ assert(!strcmp(dpi_probe_path(&resources,&target),"/file"));target.port=443;assert(!dpi_probe_path(&resources,&target));
  assert(!dpi_probe_resource_add(&resources,"https://two.test/file"));
  assert(!dpi_probe_resource_add(&resources,"https://three.test/file"));
  assert(dpi_probe_resource_add(&resources,"https://four.test/file")<0&&resources.resource_count==4);
@@ -27,5 +84,5 @@ int main(void) {
  for(unsigned i=0;i<sizeof(bad)/sizeof(*bad);++i){struct dpi_probe p={.chunked=true};assert(dpi_probe_body(&p,(const uint8_t *)bad[i],strlen(bad[i]))==-1);}
  struct dpi_probe partial={.chunked=true};assert(!dpi_probe_body(&partial,(const uint8_t *)"3\r\nab",5));assert(!partial.chunk_done&&partial.body_bytes==2);
  struct dpi_probe fixed={.length_known=true,.content_length=3};assert(!dpi_probe_body(&fixed,(const uint8_t *)"abc",3));assert(dpi_probe_body(&fixed,(const uint8_t *)"d",1)==-1);
- puts("chunked framing tests passed");return 0;
+ puts("TLS evidence, resource selection and chunked framing passed");return 0;
 }

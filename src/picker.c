@@ -208,7 +208,7 @@ void dpi_pick_observed(struct dpi_picker *p,const struct dpi_target *t,const str
 /* Мёртвая запись: победитель, у которого вышли аренда и срок знания, без
  * поиска и паузы; или опыт без победителя, которым неделю не пользовались. */
 static bool dead(const struct dpi_picker *p,const struct dpi_cache_entry *c,uint64_t now) {
-    if(c->cooldown_ms>now||c->rechecking||c->trial_started_ms||c->training_rounds)return false;
+    if(c->evidence.until_ms>now||c->cooldown_ms>now||c->rechecking||c->trial_started_ms||c->training_rounds)return false;
     for(unsigned i=0;i<DPI_MAX_LEGS;++i)if(p->legs[i].used&&equal(&p->legs[i].target,&c->target))return false;
     if(!c->winner.id){ /* история без победителя живёт неделю после последнего использования */
         return c->last_used_ms&&c->last_used_ms<=now&&now-c->last_used_ms>=DPI_LEARNED_MS;}

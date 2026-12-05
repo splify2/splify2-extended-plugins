@@ -187,7 +187,7 @@ static void family_state(void){
     assert(!unlink(path));assert(!rmdir(directory));
 }
 static void state_migration(void){
-    /* Файл DPI7, записанный прежним кодом: читается, а новая запись — DPI8. */
+    /* Файл DPI7, записанный прежним кодом: читается, а новая запись — DPI9. */
     static struct dpi_picker p,q;dpi_picker_init(&p);dpi_picker_init(&q);
     char directory[]="/tmp/recheck-migration-XXXXXX";assert(mkdtemp(directory));char path[512];snprintf(path,sizeof(path),"%s/cache",directory);
     FILE *in=fopen("tests/fixtures/state-dpi7.txt","r");assert(in);FILE *out=fopen(path,"w");assert(out);assert(!fchmod(fileno(out),0600));
@@ -200,9 +200,16 @@ static void state_migration(void){
     t.address[3]=77;strcpy(t.host,"failed.example.org");
     const struct dpi_mod_history *h=dpi_pick_history(&p,&t);assert(h&&h->outcomes[0].trials==1&&!dpi_pick_cached(&p,&t,10));
     t.address[3]=99;strcpy(t.host,"new.googlevideo.com");assert(dpi_pick_host_prior(&p,&t,10));
-    /* Переписанное в DPI8 читается так же. */
+    /* Минимальная строка DPI8 с историей без победителя: в ней ещё нет доказательства. */
+    out=fopen(path,"w");assert(out);fputs("DPI8 1000000\nE 0 0 4 6 443 9 0 203.0.0.77 failed.example.org 0 0",out);
+    for(unsigned j=0;j<DPI_MOD_KINDS;++j)fputs(" 0 0",out);
+    fputs(" 1060000 0 0 1 77 0 1 1 0 0 0\n",out);assert(!fclose(out));
+    assert(dpi_state_load(path,&q,9,10,1001000)==1);
+    t.address[3]=77;strcpy(t.host,"failed.example.org");c=dpi_pick_slot(&q,&t);
+    assert(!c->confirmed&&!c->winner.id&&!c->evidence.reason&&c->history.outcomes[0].signature==77);dpi_picker_reset(&q);
+    /* Переписанное в DPI9 читается так же. */
     assert(!dpi_state_save(path,&p,10,1001000));
-    FILE *head=fopen(path,"r");char line[16];assert(head&&fgets(line,sizeof(line),head)&&!memcmp(line,"DPI8 ",5));fclose(head);
+    FILE *head=fopen(path,"r");char line[16];assert(head&&fgets(line,sizeof(line),head)&&!memcmp(line,"DPI9 ",5));fclose(head);
     assert(dpi_state_load(path,&q,9,10,1001000)==3);
     t.address[3]=1;strcpy(t.host,"example.org");c=dpi_pick_cached(&q,&t,10);assert(c&&c->winner.mods[1].overlap==1&&c->backup.count==2);
     t.address[3]=99;strcpy(t.host,"new.googlevideo.com");assert(dpi_pick_host_prior(&q,&t,10));

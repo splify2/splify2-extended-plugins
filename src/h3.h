@@ -16,6 +16,6 @@ struct dpi_h3 {
 int dpi_h3_qpack(const uint8_t *, size_t, unsigned *status, uint64_t *length, bool *known);
 int dpi_h3_feed(struct dpi_h3 *, const uint8_t *, size_t);
 bool dpi_h3_finished(const struct dpi_h3 *);
-/* Idempotent, bounded GET / with range; no arbitrary request body. */
-size_t dpi_h3_request(const char *host, uint16_t port, uint8_t *, size_t);
+/* Ограниченный GET по пути оператора, без тела запроса. */
+size_t dpi_h3_request(const char *host, uint16_t port, const char *path, uint8_t *, size_t);
 #endif

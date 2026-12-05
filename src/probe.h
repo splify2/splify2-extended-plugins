@@ -25,6 +25,7 @@ struct dpi_probe {
     uint64_t last_body_ms;
     bool provisional, headers_done, length_known, modification_applied, progress_reported;
     bool chunked,chunk_done;
+    unsigned status;
     bool application_ok;
     unsigned chunk_state,trailer_bytes;
     uint64_t chunk_left;
@@ -41,6 +42,8 @@ int dpi_probes_init(struct dpi_probes *probes, const char *ca_file);
 /* Operator-provided HTTPS resource, exact authority, bounded idempotent GET.
  * No user request, cookies, credentials or redirect destinations are copied. */
 int dpi_probe_resource_add(struct dpi_probes *,const char *url);
+/* NULL — только проверка рукопожатия, без GET. */
+const char *dpi_probe_path(const struct dpi_probes *,const struct dpi_target *);
 bool dpi_probe_resource_known(const struct dpi_probes *,const struct dpi_target *);
 void dpi_probes_close(struct dpi_probes *probes);
 int dpi_probe_start(struct dpi_probes *probes, const struct dpi_leg *leg, const char *interface, uint32_t mark);

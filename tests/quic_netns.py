@@ -303,7 +303,7 @@ def inside(dependencies,binary):
             assert 'event=udp-discovery-class-trial' in log.read_text(),log.read_text()
             assert 'event=udp-correlated-progress' in log.read_text()
             stop_daemon()
-            assert (tmp/'state').read_text().startswith('DPI8 ')
+            assert (tmp/'state').read_text().startswith('DPI9 ')
             # Expire only the saved leases. Retained exact UDP experience
             # must be tried before the first original, then re-correlated.
             state_lines=(tmp/'state').read_text().splitlines()

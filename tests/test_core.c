@@ -95,7 +95,10 @@ static void picker(void) {
     assert(dpi_pick_begin(&p,&t,false,100,700,recipes,2,unused)==0);
     assert(!dpi_pick_confirm(&p,&t,recipes[0].id,&r,700)); /* hello alone not confirmed */
     r.unique_bytes=65536;assert(!dpi_pick_confirm(&p,&t,recipes[0].id,&r,700));
-    r.body_complete=true;assert(dpi_pick_confirm(&p,&t,recipes[0].id,&r,700));
+    r.body_complete=true;r.unique_bytes=65535;assert(!dpi_pick_confirm(&p,&t,recipes[0].id,&r,700));
+    r.unique_bytes=65536;r.certificate_ok=false;assert(!dpi_pick_confirm(&p,&t,recipes[0].id,&r,700));
+    r.certificate_ok=true;r.modification_applied=false;assert(!dpi_pick_confirm(&p,&t,recipes[0].id,&r,700));
+    r.modification_applied=true;assert(dpi_pick_confirm(&p,&t,recipes[0].id,&r,700));
     assert(dpi_pick_cached(&p,&t,1000)->confirmed);
     assert(dpi_pick_cached(&p,&t,1000)->winner.mods[0].kind==DPI_MOD_SPLIT);
     struct dpi_target tls_only=target(8);struct dpi_probe_result tls={.modification_applied=true,.tls_exchange_ok=true,.certificate_ok=true};
@@ -189,6 +192,10 @@ static void backend(void) {
     fclose(f);
     f=tmpfile();assert(f);strcpy(t.host,"example.org\n--filter-tcp=*");
     assert(dpi_nfqws2_plan(f,&t,&r)==-1);assert(ftell(f)==0);fclose(f);
+    t=target(1);t.proto=17;t.variant=1;unsigned n=dpi_compose(17,NULL,recipes);unsigned rejected=0;
+    for(unsigned i=0;i<n;++i)if(recipes[i].mods[0].kind==DPI_MOD_FAKE_QUIC){
+        f=tmpfile();assert(f&&dpi_nfqws2_plan(f,&t,&recipes[i])==-1&&ftell(f)==0);fclose(f);++rejected;}
+    assert(rejected>=2);
     t=target(1);r.mods[0].kind=DPI_MOD_FAKE_QUIC;
     f=tmpfile();assert(f);assert(dpi_nfqws2_plan(f,&t,&r)==-1);fclose(f);
 }

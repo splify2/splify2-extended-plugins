@@ -111,6 +111,8 @@ struct live {
     struct dpi_target target;
     struct pkt client_packet;
     bool client_known;
+    struct dpi_probe_result direct; /* Только текущая работа: одна точная цель и неизменный ресурс. */
+    struct dpi_probe_result bulk_proof;
     uint64_t bulk_symptom_ms;
     struct dpi_recipe bulk_known;
     uint64_t bulk_ready_ms;
@@ -398,6 +400,7 @@ static void bulk_stop(struct live *l) {
     for(unsigned i=0;i<DPI_MAX_LEGS;++i){dpi_probe_cancel(&l->probes,i);l->picker.legs[i].used=false;}
     l->bulk_ready=0;l->job=false;
 }
+static void evidence(struct live *,const struct dpi_leg *,const struct dpi_probe_result *,enum dpi_reason,uint64_t);
 static void bulk_publish(struct live *l,uint64_t now) {
     uint64_t compare=l->bulk_symptom_ms+650;
     if(compare<l->started+50)compare=l->started+50;
@@ -406,13 +409,12 @@ static void bulk_publish(struct live *l,uint64_t now) {
         if(p->stage!=DPI_PROBE_UNUSED&&dpi_recipe_signature(&p->leg.recipe)==dpi_recipe_signature(&l->bulk_known)&&
            p->last_body_ms&&now-p->last_body_ms<40)return;
     }
-    struct dpi_probe_result proof={.exchange_ok=true,.certificate_ok=true,.body_complete=true,
-        .modification_applied=true,.unique_bytes=DPI_CONFIRM_BYTES};
+    struct dpi_probe_result proof=l->bulk_proof;
     for(unsigned i=0;i<DPI_MAX_LEGS;++i){struct dpi_leg leg=l->picker.legs[i];
         if(!leg.used||leg.id!=l->bulk_ready)continue;
         if(dpi_pick_result(&l->picker,leg.id,&proof,now)){
             l->winner=true;l->state_dirty=true;
-            (void)dpi_pick_confirm(&l->picker,&leg.target,leg.recipe.id,&proof,now);
+            if(dpi_pick_confirm(&l->picker,&leg.target,leg.recipe.id,&proof,now))evidence(l,&leg,&proof,DPI_R_CONFIRMED,now);
             target_log("bulk-switch-confirmed",&leg.target,now,leg.recipe.id);
             printf("event=bulk-latency total_ms=%" PRIu64 " symptom_ms=%" PRIu64 "\n",now-l->started,now-l->bulk_symptom_ms);fflush(stdout);
             recover(l,&leg.target,now);bulk_stop(l);
@@ -420,6 +422,34 @@ static void bulk_publish(struct live *l,uint64_t now) {
         return;
     }
     l->bulk_ready=0;
+}
+static bool http_target(const struct dpi_target *t) {
+    return t->proto==6||(t->proto==17&&(t->variant==1||t->variant==2));
+}
+static bool full_body(const struct dpi_probe_result *r) {
+    return r->certificate_ok&&r->exchange_ok&&r->body_complete&&r->unique_bytes>=DPI_CONFIRM_BYTES;
+}
+static enum dpi_reason http_reason(const struct dpi_probe_result *r) {
+    if(r->handshake_only&&r->certificate_ok)return DPI_R_HANDSHAKE_ONLY;
+    switch(r->failure){
+    case DPI_PROBE_FAILURE_TIMEOUT:return DPI_R_TIMEOUT;
+    case DPI_PROBE_FAILURE_CERTIFICATE:return DPI_R_CERTIFICATE;
+    case DPI_PROBE_FAILURE_TRANSPORT:return DPI_R_TRANSPORT;
+    case DPI_PROBE_FAILURE_APPLICATION:return DPI_R_APPLICATION;
+    default:break;
+    }
+    if(r->certificate_ok&&r->tls_exchange_ok&&r->status>=200&&r->status!=200&&r->status!=206)return DPI_R_HTTP_STATUS;
+    if(r->certificate_ok&&r->exchange_ok&&r->body_complete&&r->unique_bytes<DPI_CONFIRM_BYTES)return DPI_R_SHORT_BODY;
+    return DPI_R_APPLICATION;
+}
+static void evidence(struct live *l,const struct dpi_leg *leg,const struct dpi_probe_result *r,enum dpi_reason why,uint64_t now) {
+    const struct dpi_target *t=&leg->target;
+    struct dpi_cache_entry *c=dpi_pick_slot(&l->picker,t);
+    c->evidence=(struct dpi_evidence){why,leg->recipe.id,r->status,r->unique_bytes,now+DPI_TLS_LEARNED_MS};
+    l->state_dirty=true;
+    char ip[INET6_ADDRSTRLEN];inet_ntop(t->family==4?AF_INET:AF_INET6,t->address,ip,sizeof(ip));
+    printf("event=probe-evidence ms=%" PRIu64 " host=%s ip=%s port=%u af=%u proto=%u variant=%u epoch=%u recipe=%u reason=%u status=%u bytes=%" PRIu64 "\n",
+        now,t->host,ip,t->port,t->family,t->proto,t->variant,t->path_epoch,leg->recipe.id,why,r->status,r->unique_bytes);fflush(stdout);
 }
 static void probe_event(void *ctx,const struct dpi_leg *leg,const struct dpi_probe_result *result,bool final,uint64_t now) {
     struct live *l=ctx;
@@ -434,6 +464,52 @@ static void probe_event(void *ctx,const struct dpi_leg *leg,const struct dpi_pro
             target_log("bulk-confirmation-deferred",&leg->target,now,leg->recipe.id);
         }
         return;
+    }
+    if(http_target(&leg->target)){
+        /* Для обычного сайта сохраняем прежнее предварительное TLS-свидетельство,
+         * только если direct действительно не получил HTTP-ответа. Для медиа и
+         * явного ресурса промежуточный результат не участвует в выборе. */
+        bool tls_trial=leg->id&&!l->bulk&&!dpi_probe_resource_known(&l->probes,&leg->target)&&
+            dpi_probe_path(&l->probes,&leg->target)!=NULL&&!l->direct.status&&
+            (l->direct.failure==DPI_PROBE_FAILURE_TRANSPORT||l->direct.failure==DPI_PROBE_FAILURE_TIMEOUT);
+        if(!final&&!tls_trial)return;
+        if(final){
+            bool full=full_body(result);
+            enum dpi_reason why=http_reason(result);
+            if(!leg->id)l->direct=*result;
+            else if((why==DPI_R_HTTP_STATUS||why==DPI_R_SHORT_BODY)&&http_reason(&l->direct)==why&&
+                    l->direct.status==result->status&&(why!=DPI_R_SHORT_BODY||l->direct.unique_bytes==result->unique_bytes))
+                why=DPI_R_UNSUITABLE;
+            if(why==DPI_R_HANDSHAKE_ONLY||why==DPI_R_UNSUITABLE||(!leg->id&&full)){
+                evidence(l,leg,result,full?DPI_R_DIRECT_BODY:why,now);
+                struct dpi_cache_entry *c=dpi_pick_slot(&l->picker,&leg->target);
+                if(full||!c->confirmed){
+                    /* Закрываем старую пробную аренду без штрафа рецепту или его семейству. */
+                    c->winner=c->backup=(struct dpi_recipe){0};c->confirmed=false;
+                    c->expires_ms=c->learned_until_ms=c->trial_started_ms=0;
+                }
+                if(full){target_log(l->bulk?"bulk-control-healthy":"direct-ok",&leg->target,now,0);
+                    if(leg->target.proto==17)recover(l,&leg->target,now);}
+                dpi_pick_pause(&l->picker,&leg->target,now);l->baseline=false;bulk_stop(l);return;
+            }
+            if(!leg->id&&(why==DPI_R_HTTP_STATUS||why==DPI_R_SHORT_BODY)){
+                evidence(l,leg,result,why,now);l->baseline=false;return;
+            }
+            if(leg->id&&((!tls_trial&&(why==DPI_R_HTTP_STATUS||why==DPI_R_SHORT_BODY))||(full&&!result->modification_applied))){
+                evidence(l,leg,result,full?DPI_R_UNMODIFIED:why,now);
+                /* Нет доказательства передачи или применения: без голоса в статистике. */
+                dpi_pick_pause(&l->picker,&leg->target,now);bulk_stop(l);return;
+            }
+            if(!full)evidence(l,leg,result,why,now);
+            if(leg->id&&full&&!l->bulk&&!l->winner){
+                if(dpi_pick_result(&l->picker,leg->id,result,now)&&dpi_pick_confirm(&l->picker,&leg->target,leg->recipe.id,result,now)){
+                    evidence(l,leg,result,DPI_R_CONFIRMED,now);
+                    dpi_pick_record_context(&l->picker,&leg->target,&leg->recipe,true,true,DPI_STAGE_BODY,capabilities);
+                    l->winner=true;target_log("confirmed",&leg->target,now,leg->recipe.id);recover(l,&leg->target,now);bulk_stop(l);
+                }
+                return;
+            }
+        }
     }
     if(final)refine_failed(l,leg,result);
     if(l->bulk){
@@ -451,7 +527,7 @@ static void probe_event(void *ctx,const struct dpi_leg *leg,const struct dpi_pro
         bool known=l->bulk_known.id&&dpi_recipe_signature(&leg->recipe)==dpi_recipe_signature(&l->bulk_known);
         if(known&&full){
             (void)dpi_pick_result(&l->picker,leg->id,result,now);
-            (void)dpi_pick_confirm(&l->picker,&leg->target,l->bulk_known.id,result,now);
+            if(dpi_pick_confirm(&l->picker,&leg->target,l->bulk_known.id,result,now))evidence(l,leg,result,DPI_R_CONFIRMED,now);
             dpi_pick_record_context(&l->picker,&leg->target,&leg->recipe,true,true,DPI_STAGE_BODY,capabilities);
             l->state_dirty=true;target_log("bulk-control-healthy",&leg->target,now,leg->recipe.id);
             dpi_pick_pause(&l->picker,&leg->target,now);bulk_stop(l);
@@ -460,7 +536,7 @@ static void probe_event(void *ctx,const struct dpi_leg *leg,const struct dpi_pro
              * or the warm comparison window ends. This result is already
              * CA/body verified; no incomplete response is stored here. */
             dpi_pick_record_context(&l->picker,&leg->target,&leg->recipe,true,true,DPI_STAGE_BODY,capabilities);
-            if(!l->bulk_ready){l->bulk_ready=leg->id;l->bulk_ready_ms=now;}
+            if(!l->bulk_ready){l->bulk_ready=leg->id;l->bulk_ready_ms=now;l->bulk_proof=*result;}
             bulk_publish(l,now);
         }else{
             (void)dpi_pick_result(&l->picker,leg->id,&(struct dpi_probe_result){0},now);
@@ -501,7 +577,7 @@ static void probe_event(void *ctx,const struct dpi_leg *leg,const struct dpi_pro
         if(result->exchange_ok||result->tls_exchange_ok){
             if(!result->modification_applied){target_log("probe-unmodified",&leg->target,now,leg->recipe.id);return;}
             if(dpi_pick_confirm(&l->picker,&leg->target,leg->recipe.id,result,now)){
-                l->state_dirty=true;
+                evidence(l,leg,result,DPI_R_CONFIRMED,now);
                 dpi_pick_record_context(&l->picker,&leg->target,&leg->recipe,true,result->modification_applied,DPI_STAGE_BODY,capabilities);
                 target_log("confirmed",&leg->target,now,leg->recipe.id);
             }
@@ -641,10 +717,13 @@ static void signal_event(void *ctx,uint64_t id,const struct dpi_target *t,enum d
     }
     if(!l->count||now>=l->deadline)return;
     l->job=true;
-    if(!warm&&!prior_recipe){struct dpi_leg direct={.target=*t,.deadline_ms=now+1200};if(direct.deadline_ms>l->deadline)direct.deadline_ms=l->deadline;
+    l->direct=(struct dpi_probe_result){0};
+    if(http_target(t)||(!warm&&!prior_recipe)){struct dpi_leg direct={.target=*t,.deadline_ms=now+((warm||prior_recipe)?250:1200)};if(direct.deadline_ms>l->deadline)direct.deadline_ms=l->deadline;
         l->baseline=dpi_probe_start(&l->probes,&direct,l->interface,l->probe_mark|l->probe_route_mark)>=0;
         if(l->baseline)++l->probes_started;
-        else{l->job=false;target_log("control-unavailable",t,now,0);}}
+        else{l->job=false;dpi_pick_pause(&l->picker,t,now);
+            if(http_target(t))evidence(l,&direct,&l->direct,DPI_R_CONTROL_UNAVAILABLE,now);
+            target_log("control-unavailable",t,now,0);}}
 }
 /* Only retry recognized, idempotent handshake requests on their original
  * tuple. No RTP, application datagrams, discovery from a new socket, or

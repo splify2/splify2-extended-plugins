@@ -11,7 +11,8 @@ int dpi_nfqws2_plan(FILE *out, const struct dpi_target *t, const struct dpi_reci
     }
     /* Reject unrepresentable native parameters before writing any output. */
     for(unsigned i=0;i<r->count;++i){const struct dpi_modification *m=&r->mods[i];
-        if(m->kind==DPI_MOD_FAKE_STUN||m->kind==DPI_MOD_QUIC_SPLIT||m->kind==DPI_MOD_QUIC_DISORDER||m->position==2||m->kind==DPI_MOD_IPFRAG||(m->fooling&(DPI_FOOL_TTL4|DPI_FOOL_TTL6|DPI_FOOL_TTL8))||
+        /* Нативный Google Initial не представим через fake_default_quic. */
+        if(m->kind==DPI_MOD_FAKE_QUIC||m->kind==DPI_MOD_FAKE_STUN||m->kind==DPI_MOD_QUIC_SPLIT||m->kind==DPI_MOD_QUIC_DISORDER||m->position==2||m->kind==DPI_MOD_IPFRAG||(m->fooling&(DPI_FOOL_TTL4|DPI_FOOL_TTL6|DPI_FOOL_TTL8))||
            (m->kind==DPI_MOD_FAKE_TLS&&m->position))return -1;
     }
     char address[INET6_ADDRSTRLEN];
@@ -28,7 +29,6 @@ int dpi_nfqws2_plan(FILE *out, const struct dpi_target *t, const struct dpi_reci
         case DPI_MOD_DISORDER: fprintf(out,"--lua-desync=multidisorder:pos=%s",position); break;
         case DPI_MOD_FAKE_TLS: fputs("--lua-desync=fake:blob=fake_default_tls",out); break;
         case DPI_MOD_HOSTFAKE: fprintf(out,"--lua-desync=hostfakesplit:host=%s",m->position?"ozon.ru":"example.org"); break;
-        case DPI_MOD_FAKE_QUIC: fputs("--lua-desync=fake:blob=fake_default_quic",out); break;
         default: return -1;
         }
         if(m->overlap)fprintf(out,":seqovl=%u",m->overlap);

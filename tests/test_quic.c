@@ -300,7 +300,22 @@ static void sessions(void) {
     (void)dpi_quic_feed(&sessions,7,42,&p,true,1002,&name);
     assert(!name.session&&!name.correlated_reply);
 }
+static void h3_request_path(void) {
+    uint8_t out[768];
+    size_t n=dpi_h3_request("unit.test",8443,"/asset",out,sizeof(out)),w;
+    uint64_t len;
+    assert(n&&out[0]==1&&!dpi_quic_varint(out+1,n-1,&len,&w)&&len==n-1-w);
+    /* Статическое имя :path (индекс 1), затем точное значение и :authority. */
+    const uint8_t prefix[]={0,0,0xd1,0xd7,0x51,6,'/','a','s','s','e','t',0x50,14};
+    assert(len>=sizeof(prefix)+14&&!memcmp(out+1+w,prefix,sizeof(prefix)));
+    assert(!memcmp(out+1+w+sizeof(prefix),"unit.test:8443",14));
+    assert(!dpi_h3_request("unit.test",8443,"/asset",out,n-1));
+    assert(!dpi_h3_request("unit.test",443,"/asset?sig=secret",out,sizeof(out)));
+    n=dpi_h3_request("unit.test",443,"/",out,sizeof(out));
+    assert(n&&!dpi_quic_varint(out+1,n-1,&len,&w)&&out[1+w+4]==0xc1);
+}
 int main(void) {
+    h3_request_path();
     discovery_fakes();
     sessions();
     h3();

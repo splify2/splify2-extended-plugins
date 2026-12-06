@@ -38,12 +38,13 @@ build/test-core: $(LIBSRC) tests/test_core.c $(wildcard src/*.h vendor/zapret2/*
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(LIBSRC) tests/test_core.c $(LDFLAGS) -o $@
 build/test-native: $(LIBSRC) tests/test_native.c $(wildcard src/*.h vendor/zapret2/*.h vendor/rfc/*.h) | build
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(LIBSRC) tests/test_native.c $(LDFLAGS) -o $@
-test: build/test-core build/test-native build/test-path build/test-probe build/test-panel build/steer-dpi-replay
+test: build/test-core build/test-native build/test-path build/test-probe build/test-panel build/test-held build/steer-dpi-replay
 	./build/test-core
 	./build/test-native
 	./build/test-path
 	./build/test-probe
 	./build/test-panel
+	./build/test-held
 	./build/steer-dpi-replay < tests/tls-silent.replay
 sanitize: | build
 	$(CC) $(CPPFLAGS) -O1 -g -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined $(LIBSRC) tests/test_core.c -o build/test-sanitize
@@ -54,6 +55,8 @@ sanitize: | build
 	./build/test-probe-sanitize
 	$(CC) $(CPPFLAGS) -O1 -g -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined $(LIBSRC) $(QUIC_CRYPTO) src/probe.c tests/test_panel.c $(TLS_FLAGS) -o build/test-panel-sanitize
 	./build/test-panel-sanitize
+	$(CC) $(CPPFLAGS) -O1 -g -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined $(LIBSRC) $(QUIC_CRYPTO) src/probe.c tests/test_held.c $(TLS_FLAGS) -o build/test-held-sanitize
+	./build/test-held-sanitize
 clean:
 	rm -rf build
 
@@ -118,3 +121,5 @@ panel-test: build/test-panel
 	./build/test-panel
 build/test-panel: $(LIBSRC) $(QUIC_CRYPTO) src/probe.c src/live.c tests/test_panel.c $(wildcard src/*.h) | build
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(LIBSRC) $(QUIC_CRYPTO) src/probe.c tests/test_panel.c $(LDFLAGS) $(TLS_FLAGS) -o $@
+build/test-held: $(LIBSRC) $(QUIC_CRYPTO) src/probe.c src/live.c tests/test_held.c $(wildcard src/*.h) | build
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(LIBSRC) $(QUIC_CRYPTO) src/probe.c tests/test_held.c $(LDFLAGS) $(TLS_FLAGS) -o $@

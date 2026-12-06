@@ -154,10 +154,10 @@ static int append_original(struct dpi_batch *batch,const uint8_t *b,const struct
     }
     return 0;
 }
-int dpi_backend_tail(const uint8_t *b,size_t n,size_t offset,struct dpi_batch *batch) {
-    batch->count=0;batch->drop_original=false;struct pkt p;
-    if(pkt_parse(b,n,&p)||p.proto!=6||offset>=p.pl_len)return 0;
-    return append_original(batch,b,&p,offset,p.pl_len-offset)?-1:1;
+int dpi_backend_append_tail(const uint8_t *b,size_t n,size_t offset,struct dpi_batch *batch) {
+    struct pkt p;
+    if(pkt_parse(b,n,&p)||p.proto!=6||offset>=p.pl_len)return -1;
+    return append_original(batch,b,&p,offset,p.pl_len-offset);
 }
 /* Шаблон genhost в zapret2: хвост шаблона либо буквенно-цифровая метка перед ним. */
 static int google_host(uint8_t *out,size_t len) {

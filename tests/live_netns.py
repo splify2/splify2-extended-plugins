@@ -276,7 +276,11 @@ def inside(binary):
                 # survive until the whole record can actually be transformed.
                 expired.write_text('\n'.join(line if line.startswith(('DPI','F ')) else ' '.join(['E','0']+line.split(' ')[2:]) for line in lines)+'\n')
                 start(['--learn','--state',str(expired)])
-                before=time.monotonic();fragmented_tls(early_sni=True)
+                before=time.monotonic()
+                try:
+                    fragmented_tls(early_sni=True)
+                except (OSError,RuntimeError) as error:
+                    raise RuntimeError('fragmented retained trial failed:\n'+log.read_text()) from error
                 measurements['retained_fragmented_tcp_ms']=round((time.monotonic()-before)*1000,2)
                 wait('event=tcp-retained-prior-progress ',2);wait('event=client-held-mod ',2)
                 if 'event=probe-start ' in log.read_text():raise RuntimeError('fragmented retained trial waited for control')

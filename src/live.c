@@ -205,40 +205,68 @@ static void held_release(struct live *l,struct held_hello *h,unsigned verdict) {
     for(unsigned i=0;i<h->count;++i)if(dpi_nfq_verdict(&l->queue,h->packets[i].q.id,verdict))stop=1;
     h->count=0;
 }
-static int hold(struct live *l,const struct dpi_nfq_packet *q,const struct pkt *p,const struct dpi_hello_name *name,const struct dpi_recipe *recipe,uint64_t now,const struct pkt *probe_packet) {
+static void held_tcp_expire(struct live *l,uint64_t now) {
+    for(unsigned i=0;i<LIVE_HELD;++i){struct held_hello *h=&l->held[i];
+        if(!h->count||h->quic||now-h->started<20)continue;
+        if(l->trace_budget){--l->trace_budget;printf("event=client-held-timeout flow=%" PRIu64 " packets=%u wait_ms=%" PRIu64 "\n",h->id,h->count,now-h->started);fflush(stdout);}
+        held_release(l,h,NF_ACCEPT);
+    }
+}
+static struct held_hello *hold_tcp(struct live *l,const struct dpi_nfq_packet *q,const struct pkt *p,uint64_t now) {
     struct held_hello *h=NULL,*free_slot=NULL;
+    if(!p->pl_len&&!(p->tcp_flags&(PKT_F_SYN|PKT_F_FIN|PKT_F_RST)))return NULL;
     for(unsigned i=0;i<LIVE_HELD;++i){if(l->held[i].count&&!l->held[i].quic&&l->held[i].id==q->flow_id)h=&l->held[i];else if(!l->held[i].count)free_slot=&l->held[i];}
-    if(p->tcp_flags&(PKT_F_SYN|PKT_F_FIN|PKT_F_RST)){if(h)held_release(l,h,NF_ACCEPT);return NF_ACCEPT;}
-    if(!p->pl_len)return NF_ACCEPT;
+    if(p->tcp_flags&(PKT_F_SYN|PKT_F_FIN|PKT_F_RST)){if(h)held_release(l,h,NF_ACCEPT);return NULL;}
     if(!h){
-        if(p->kind!=PL_TLS_CH||p->pl_len<9||5u+((unsigned)p->pl[3]<<8|p->pl[4])<=p->pl_len||!free_slot)return NF_ACCEPT;
+        if(p->kind!=PL_TLS_CH||5u+((unsigned)p->pl[3]<<8|p->pl[4])<=p->pl_len||!free_slot)return NULL;
         h=free_slot;h->quic=false;h->id=q->flow_id;h->started=now;
     }
-    if(h->count==3||q->length>DPI_BACKEND_PACKET){held_release(l,h,NF_ACCEPT);return NF_ACCEPT;}
+    if(h->count==3||q->length>DPI_BACKEND_PACKET){held_release(l,h,NF_ACCEPT);return NULL;}
     struct held_packet *saved=&h->packets[h->count++];saved->q=*q;memcpy(saved->bytes,q->payload,q->length);saved->q.payload=saved->bytes;
-    if(!name->record)return DPI_NFQ_DEFER;
+    return h;
+}
+/* The SNI reassembler can outlive an NFQUEUE hold. Its record is evidence
+ * for classification, not proof that we can still replace the original. */
+static bool held_tcp_covers(const struct held_hello *h,const struct dpi_hello_name *name) {
+    size_t covered=0;
+    for(unsigned i=0;i<h->count;++i){const struct held_packet *v=&h->packets[i];struct pkt part;
+        if(v->q.mark!=h->packets[0].q.mark||pkt_parse(v->bytes,v->q.length,&part))return false;
+        size_t off=(uint32_t)(part.seq-name->sequence);
+        if(off>covered)return false;
+        size_t bytes=name->record_length-off;if(bytes>part.pl_len)bytes=part.pl_len;
+        if(memcmp(part.pl,name->record+off,bytes))return false;
+        if(off+bytes>covered)covered=off+bytes;
+    }
+    return covered==name->record_length;
+}
+static int held_tcp_emit(struct live *l,struct held_hello *h,const struct pkt *p,const struct dpi_hello_name *name,const struct dpi_recipe *recipe,uint64_t now,const struct pkt *probe_packet) {
     unsigned verdict=NF_ACCEPT;
     if(recipe&&recipe->count){
         struct held_packet *first=&h->packets[0];
         int generated=dpi_backend_record(first->bytes,first->q.length,recipe,name->record,name->record_length,name->sequence,&l->batch);
-        if(generated>0&&!raw_send(l,&l->batch,first->q.mark)){
-            if(probe_packet)dpi_probe_applied(&l->probes,probe_packet);
-            else note_applied(l,q->flow_id,p,name->host,recipe,now);
-            ++l->modified;l->generated+=l->batch.count;
-            if(l->batch.drop_original){
-                verdict=NF_DROP;
-                /* Preserve trailing CCS/early-data bytes outside the ClientHello.
-                 * TCP sequence numbers remain unchanged; no application replay. */
-                for(unsigned i=0;i<h->count;++i){struct held_packet *v=&h->packets[i];struct pkt part;
-                    if(pkt_parse(v->bytes,v->q.length,&part)){verdict=NF_ACCEPT;break;}
-                    size_t off=(uint32_t)(part.seq-name->sequence);
-                    size_t tail=off>=name->record_length?0:name->record_length-off;
-                    if(tail<part.pl_len){int built=dpi_backend_tail(v->bytes,v->q.length,tail,&l->batch);
-                        if(built<0||(built>0&&raw_send(l,&l->batch,v->q.mark))){++l->send_errors;verdict=NF_ACCEPT;break;}}
-                }
+        if(generated>0&&l->batch.drop_original){
+            /* Build trailing CCS/early data too, before sending any replacement.
+             * Keep the original sequence numbers and do not replay overlaps. */
+            size_t end=name->record_length;
+            for(unsigned i=0;i<h->count;++i){const struct held_packet *v=&h->packets[i];struct pkt part;
+                if(pkt_parse(v->bytes,v->q.length,&part)){generated=-1;break;}
+                size_t off=(uint32_t)(part.seq-name->sequence);
+                if(off+part.pl_len<=end)continue;
+                if(dpi_backend_append_tail(v->bytes,v->q.length,end-off,&l->batch)<0){generated=-1;break;}
+                end=off+part.pl_len;
             }
-            if(l->trace_budget){--l->trace_budget;printf("event=client-held-mod host=%s recipe=%u packets=%u record=%zu wait_ms=%" PRIu64 "\n",name->host,recipe->id,h->count,name->record_length,now-h->started);fflush(stdout);}
-        }else if(generated<0)++l->unsupported;
+        }
+        if(generated<0)++l->unsupported;
+        else if(generated>0){
+            if(raw_send(l,&l->batch,first->q.mark))++l->send_errors;
+            else{
+                if(probe_packet)dpi_probe_applied(&l->probes,probe_packet);
+                else note_applied(l,h->id,p,name->host,recipe,now);
+                ++l->modified;l->generated+=l->batch.count;
+                if(l->batch.drop_original)verdict=NF_DROP;
+                if(l->trace_budget){--l->trace_budget;printf("event=client-held-mod host=%s recipe=%u packets=%u record=%zu wait_ms=%" PRIu64 "\n",name->host,recipe->id,h->count,name->record_length,now-h->started);fflush(stdout);}
+            }
+        }
     }
     held_release(l,h,verdict);return DPI_NFQ_DEFER;
 }
@@ -1053,6 +1081,14 @@ static int queued(void *ctx,const struct dpi_nfq_packet *q) {
     }
     if(q->reply)return NF_ACCEPT;
     if(packet.proto==17&&!quic.opened)return NF_ACCEPT;
+    struct held_hello *tcp_held=NULL;
+    if(packet.proto==6){
+        if(!probe||(recipe&&recipe->count))tcp_held=hold_tcp(l,q,&packet,now);
+        if(tcp_held){
+            if(!name.record||!held_tcp_covers(tcp_held,&name))return DPI_NFQ_DEFER;
+        }else if(!name.record||packet.kind!=PL_TLS_CH||packet.seq!=name.sequence||
+                 packet.pl_len<name.record_length)return NF_ACCEPT;
+    }
     const char *host=packet.proto==17?quic.host:name.host;
     if(!recipe&&!probe&&host&&host[0]){struct dpi_target t={.family=packet.family,.proto=packet.proto,.port=packet.dport,.path_epoch=l->monitor.path_epoch};
         if(quic.session)t.variant=quic.session->version==DPI_QUIC_V1?1:2;
@@ -1060,7 +1096,7 @@ static int queued(void *ctx,const struct dpi_nfq_packet *q) {
         if(cached)recipe=&cached->winner;
         /* SNI can precede the end of a fragmented ClientHello. Reserving the
          * one-shot trial before assembly lost its recipe on the last piece. */
-        else if(l->learn&&packet.proto==6&&name.record){
+        else if(l->learn&&packet.proto==6){
             unsigned trials=0;
             for(unsigned i=0;i<DPI_MAX_LEGS;++i)trials+=l->probes.legs[i].stage!=DPI_PROBE_UNUSED;
             for(unsigned i=0;i<LIVE_UDP_SAVED;++i)trials+=l->udp_saved[i].used&&l->udp_saved[i].trial;
@@ -1088,11 +1124,9 @@ static int queued(void *ctx,const struct dpi_nfq_packet *q) {
         }
         recipe=NULL;
     }
-    if(packet.proto==6&&(!probe||(recipe&&recipe->count))&&hold(l,q,&packet,&name,recipe,now,probe?&probe_packet:NULL)==DPI_NFQ_DEFER)return DPI_NFQ_DEFER;
+    if(tcp_held)return held_tcp_emit(l,tcp_held,&packet,&name,recipe,now,probe?&probe_packet:NULL);
     if(!recipe||!recipe->count)return NF_ACCEPT;
     int generated=packet.proto==17?dpi_quic_backend(q->payload,q->length,recipe,quic.opened,quic.session?&quic.session->client_keys:NULL,quic.cut,&l->batch):dpi_backend_build(q->payload,q->length,recipe,&l->batch);
-    if(packet.proto==6&&!generated&&name.host[0])generated=dpi_backend_cut(q->payload,q->length,recipe,name.cut,name.extension_cut,&l->batch);
-    if(packet.proto==6&&!generated&&name.record)generated=dpi_backend_hello(q->payload,q->length,recipe,name.record,name.record_length,name.sequence,name.cut,name.extension_cut,&l->batch);
     if(!probe&&l->trace_budget&&host&&host[0]){
         --l->trace_budget;printf("event=client-mod host=%s recipe=%u flow=%" PRIu64 " action=%s payload=%zu kind=%u record=%zu cut=%zu\n",
             host,recipe->id,id,generated>0?"modify":"pass",packet.pl_len,packet.kind,name.record_length,name.cut);fflush(stdout);
@@ -1359,7 +1393,7 @@ int main(int argc,char **argv) {
             if(exit_code)break;}
         if(fds[2+DPI_MAX_LEGS].revents&(POLLERR|POLLHUP|POLLNVAL)){fprintf(stderr,"header NFQUEUE unavailable\n");exit_code=1;break;}
         uint64_t now=now_ms();
-        for(unsigned i=0;i<LIVE_HELD;++i)if(l.held[i].count&&!l.held[i].quic&&now-l.held[i].started>=20)held_release(&l,&l.held[i],NF_ACCEPT);
+        held_tcp_expire(&l,now);
         for(unsigned i=0;i<DPI_MAX_LEGS;++i)dpi_probe_step(&l.probes,i,fds[i+1].revents,now,probe_event,&l);
         if(dpi_migration_step(&l.migrations,now,migration_guard,migration_done,&l)<0)perror("QUIC migration read");
         quic_held_tick(&l,now);udp_tick(&l,now);dpi_quic_forget(&l.quic,now);dpi_pick_expire(&l.picker,now);

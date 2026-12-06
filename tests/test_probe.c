@@ -20,6 +20,9 @@ static void tls_cases(void){
     assert(X509_set_issuer_name(cert,subject)&&X509_set_pubkey(cert,key)&&X509_sign(cert,key,EVP_sha256())>0);
     assert(SSL_CTX_use_certificate(server,cert)&&SSL_CTX_use_PrivateKey(server,key));
     SSL_CTX_set_verify(client,SSL_VERIFY_PEER,NULL);assert(X509_STORE_add_cert(SSL_CTX_get_cert_store(client),cert));
+    static char large[70080];
+    strcpy(large,"HTTP/1.1 200 OK\r\nContent-Length: 70000\r\n\r\n");
+    memset(large+strlen(large),'x',70000);
     static const struct {const char *response;unsigned status,bytes;enum dpi_probe_failure failure;} replies[]={
         {NULL,0,0,0},{NULL,0,0,DPI_PROBE_FAILURE_CERTIFICATE},
         {"HTTP/1.1 403 Forbidden\r\n\r\n",403,0,0},
@@ -33,13 +36,15 @@ static void tls_cases(void){
         {"HTTP/1.1 103 Early Hints\r\n\r\nHTTP/1.1 204 No Content\r\n\r\n",204,0,0},
         {"HTTP/1.1 304 Not Modified\r\nContent-Length: 12345\r\n\r\n",304,0,0},
         {"",0,0,DPI_PROBE_FAILURE_TIMEOUT},
+        {large,200,65536,0}, /* Server ignored Range: sample only, not a complete body. */
     };
     for(unsigned i=0;i<sizeof(replies)/sizeof(*replies);++i){
         const char *response=replies[i].response;
         struct dpi_probes ps={0};struct dpi_probe *p=&ps.legs[0];struct observed o={0};
-        p->fd=-1;p->stage=DPI_PROBE_TLS;p->leg.target.proto=6;p->leg.deadline_ms=100;
+        ps.sample=response==large;
+        p->fd=-1;p->stage=DPI_PROBE_TLS;p->leg.target.proto=6;p->leg.deadline_ms=ps.sample?6000:100;
         p->tls=SSL_new(client);SSL *peer=SSL_new(server);BIO *a=NULL,*b=NULL;
-        assert(peer&&p->tls&&BIO_new_bio_pair(&a,0,&b,0)==1);
+        assert(peer&&p->tls&&BIO_new_bio_pair(&a,0,&b,ps.sample?100000:0)==1);
         SSL_set_bio(p->tls,a,a);SSL_set_bio(peer,b,b);SSL_set_accept_state(peer);
         assert(SSL_set1_host(p->tls,i==1?"wrong.test":"rr.googlevideo.com"));
         if(response){strcpy(p->request,"GET /fixture HTTP/1.1\r\n\r\n");p->request_length=strlen(p->request);}
@@ -57,7 +62,7 @@ static void tls_cases(void){
         assert(o.done);const struct dpi_probe_result *r=&o.result;
         bool complete=response&&!replies[i].failure;
         assert(r->failure==replies[i].failure&&r->status==replies[i].status&&r->unique_bytes==replies[i].bytes);
-        assert(r->body_complete==complete&&r->exchange_ok==complete);
+        assert(r->body_complete==(complete&&!ps.sample)&&r->exchange_ok==complete);
         assert(r->certificate_ok==(i!=1)&&r->tls_exchange_ok==(i!=1));
         assert(r->handshake_only==(i==0||(response&&!*response)));
         if(response)assert(sent);

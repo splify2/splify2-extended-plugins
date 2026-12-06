@@ -6,7 +6,7 @@
 #include <fcntl.h>
 
 static void request(struct live *l,int pair[2],char op,const char *expected) {
-    char line[128]={0};
+    char line[512]={0};
     assert(write(pair[0],&op,1)==1);
     assert(panel_command(l,pair[1])>0);
     assert(read(pair[0],line,sizeof(line)-1)==(ssize_t)strlen(expected));
@@ -159,7 +159,40 @@ static void volume_cases(struct live *l){
     dpi_picker_free(&loaded);unlink(path);dpi_picker_reset(&l->picker);
     puts("TCP 16–20 proof threshold, no-bypass and persisted cooldown passed");
 }
+/* RFC 9001 Initial for example.com. Batch verdicts into memory: no kernel
+ * queue, raw socket, TLS client or peer is involved. */
+static void cold_quic(void){
+    static struct live l;
+    dpi_monitor_init(&l.monitor,42);dpi_picker_init(&l.picker);
+    assert(!bg_init(&l.bg,NULL,NULL,6));l.learn=true;l.bg.epoch=42;
+    l.queue.fd=-1;l.queue.batching=true;
+    uint8_t bytes[1228]={0x45,0,4,0xcc,0,0,0,0,64,17,0,0,192,0,2,1,192,0,2,2,
+                         0xc3,0x50,1,0xbb,4,0xb8};
+    FILE *f=fopen("tests/fixtures/quic-rfc9001-client.hex","r");assert(f);
+    unsigned val;for(size_t i=28;i<sizeof(bytes);++i){assert(fscanf(f,"%2x",&val)==1);bytes[i]=(uint8_t)val;}
+    fclose(f);assert(!dpi_packet_checksums(bytes,sizeof(bytes)));
+    struct dpi_nfq_packet q={.id=1,.tracked=true,.payload=bytes,.length=sizeof(bytes)};
+    l.bg.lanes[0].result=(struct bg_result){.profile=1,.ok=1,.total=1,.at=1};
+    assert(queued(&l,&q)==NF_ACCEPT&&!l.modified); /* only TCP was measured */
+    l.bg.lanes[2].result=(struct bg_result){.profile=5,.ok=1,.total=1,.at=1}; /* quic-split */
+    assert(queued(&l,&q)==DPI_NFQ_DEFER&&l.modified==1&&l.queue.out_length>sizeof(bytes));
+    assert(!l.job&&!l.probes_started&&l.generated==1);
+    bg_reset(&l.bg,0);assert(queued(&l,&q)==NF_ACCEPT&&l.modified==1);
+    /* Marked sample: success is credited only to the matching private leg.
+     * At the packet cap, the unmodified Initial must not earn that credit. */
+    struct pkt tuple;assert(!pkt_parse(bytes,sizeof(bytes),&tuple));
+    struct dpi_probe *probe=&l.bg.probes.legs[0];probe->stage=DPI_PROBE_TLS;
+    probe->leg.target=(struct dpi_target){.proto=17,.variant=1,.family=4,.port=443};
+    memcpy(probe->leg.target.address,tuple.dst,16);memcpy(probe->local_address,tuple.src,16);
+    probe->local_port=tuple.sport;probe->leg.recipe=recipe_for(17,103);
+    l.bg.running=true;q.mark=l.probe_mark=0x1000;l.bg.packets=BG_PACKET_LIMIT-1;
+    assert(queued(&l,&q)==NF_ACCEPT&&!probe->modification_applied);
+    l.bg.packets=0;assert(queued(&l,&q)==DPI_NFQ_DEFER&&probe->modification_applied);
+    assert(l.bg.packets==2&&!l.probes.legs[0].modification_applied);
+    dpi_nfq_close(&l.queue);bg_close(&l.bg);dpi_monitor_free(&l.monitor);dpi_picker_free(&l.picker);
+}
 int main(void) {
+    cold_quic();
     static struct live l;
     int pair[2];assert(!socketpair(AF_UNIX,SOCK_STREAM,0,pair));
     char path[]="/tmp/recheck-panel-XXXXXX";int file=mkstemp(path);assert(file>=0);close(file);
@@ -171,13 +204,13 @@ int main(void) {
     struct dpi_cache_entry entry={.used=true,.target={.host="unit.example",.family=4,.proto=6,.path_epoch=42},.winner={.id=1},.expires_ms=1000};
     dpi_pick_restore(&l.picker,&entry);l.job=true;l.state_dirty=true;
     l.queue.received=4000000000ULL;l.queue.verdicts=4000000000ULL;l.watch.received=123;l.watch.verdicts=123;l.probes_started=5;
-    request(&l,pair,'I',"4000000000 123 4000000123 5\n");
+    request(&l,pair,'I',"4000000000 123 4000000123 5 {\"sites\":{\"name\":null,\"ok\":0,\"total\":0,\"at\":0},\"youtube\":{\"name\":null,\"ok\":0,\"total\":0,\"at\":0},\"quic\":null,\"running\":false,\"phase\":\"disabled\"}\n");
     char dir[]="/tmp/recheck-panel-dir-XXXXXX";assert(mkdtemp(dir));l.state=dir;request(&l,pair,'F',"error\n");assert(dpi_pick_cached(&l.picker,&entry.target,1));
     assert(!rmdir(dir));l.state=path;l.migrations.jobs[0].stage=DPI_MIGRATION_QUERY;request(&l,pair,'F',"busy\n");assert(!access(path,F_OK));
     l.migrations.jobs[0].stage=DPI_MIGRATION_UNUSED;request(&l,pair,'F',"ok\n");
     assert(access(path,F_OK)<0 && errno==ENOENT);assert(!dpi_pick_cached(&l.picker,&entry.target,1));
     assert(!l.job && !l.state_dirty && l.monitor.path_epoch==42 && fcntl(l.queue.fd,F_GETFD)>=0 && fcntl(l.watch.fd,F_GETFD)>=0);
-    request(&l,pair,'I',"4000000000 123 4000000123 5\n");request(&l,pair,'F',"ok\n");
+    request(&l,pair,'I',"4000000000 123 4000000123 5 {\"sites\":{\"name\":null,\"ok\":0,\"total\":0,\"at\":0},\"youtube\":{\"name\":null,\"ok\":0,\"total\":0,\"at\":0},\"quic\":null,\"running\":false,\"phase\":\"disabled\"}\n");request(&l,pair,'F',"ok\n");
     dpi_monitor_free(&l.monitor);dpi_picker_free(&l.picker);close(l.queue.fd);close(l.watch.fd);close(pair[0]);close(pair[1]);
     puts("live panel counters and checkpoint reset passed");return 0;
 }

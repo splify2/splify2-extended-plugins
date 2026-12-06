@@ -105,6 +105,9 @@ int dpi_probe_start(struct dpi_probes *ps,const struct dpi_leg *leg,const char *
     p->fd=socket(family,(leg->target.proto==17?SOCK_DGRAM:SOCK_STREAM)|SOCK_NONBLOCK|SOCK_CLOEXEC,0);if(p->fd<0)return -1;
     if((mark && setsockopt(p->fd,SOL_SOCKET,SO_MARK,&mark,sizeof(mark))) ||
        (interface&&*interface&&setsockopt(p->fd,SOL_SOCKET,SO_BINDTODEVICE,interface,(socklen_t)strlen(interface)+1)))goto fail;
+    if(ps->sample){int bulk=1,window=32768;
+        (void)setsockopt(p->fd,SOL_SOCKET,SO_PRIORITY,&bulk,sizeof(bulk));
+        (void)setsockopt(p->fd,SOL_SOCKET,SO_RCVBUF,&window,sizeof(window));}
     int status;
     if(family==AF_INET){struct sockaddr_in dst={.sin_family=AF_INET,.sin_port=htons(leg->target.port)};memcpy(&dst.sin_addr,leg->target.address,4);
         status=connect(p->fd,(struct sockaddr *)&dst,sizeof(dst));}
@@ -135,7 +138,7 @@ int dpi_probe_start(struct dpi_probes *ps,const struct dpi_leg *leg,const char *
 #endif
     }else if(SSL_set_fd(p->tls,p->fd)!=1)goto fail;
     if(SSL_set_tlsext_host_name(p->tls,leg->target.host)!=1||SSL_set1_host(p->tls,leg->target.host)!=1)goto fail;
-    const char *path=leg->volume?resource_path(ps,&leg->target):dpi_probe_path(ps,&leg->target);
+    const char *path=leg->volume?resource_path(ps,&leg->target):(ps->sample?"/":dpi_probe_path(ps,&leg->target));
     if(leg->volume&&(!path||leg->target.proto!=6))goto fail;
     if(path&&leg->target.proto==17){
         p->request_length=dpi_h3_request(leg->target.host,leg->target.port,path,(uint8_t *)p->request,sizeof(p->request));
@@ -176,7 +179,7 @@ static void complete(struct dpi_probes *ps,unsigned index,uint64_t now,dpi_probe
         .status=p->status,.failure=failure,.modification_applied=p->modification_applied,
         .exchange_ok=http_ok||(success&&p->reply_correlated),.tls_exchange_ok=tls_ok,
         .certificate_ok=p->certificate_verified,.reply_correlated=p->reply_correlated,
-        .body_complete=(http_ok&&!volume_ok)||(success&&p->reply_correlated),
+        .body_complete=(http_ok&&!volume_ok&&!p->sample_prefix)||(success&&p->reply_correlated),
         .volume_ok=volume_ok,.volume_stalled=volume_stalled,.handshake_ms=p->handshake_ms,.unique_bytes=p->body_bytes};
     struct dpi_leg leg=p->leg;dpi_probe_cancel(ps,index);if(fn)fn(ctx,&leg,&r,true,now);
 }
@@ -297,7 +300,7 @@ static void quic_step(struct dpi_probes *ps,unsigned index,uint64_t now,dpi_prob
             p->request_sent+=(size_t)result;if(p->request_sent<p->request_length){quic_interest(p);return;}}
         if(!p->request_fin){int result=SSL_stream_conclude(p->stream,0);
             if(result!=1){if(quic_retry(p,p->stream,result))return;complete(ps,index,now,fn,ctx,false);return;}p->request_fin=true;}
-        p->stage=DPI_PROBE_READ;
+        p->stage=DPI_PROBE_READ;p->last_body_ms=now;
     }
     /* Servers may open control and QPACK streams. Bounded drain, never used
      * as application-body evidence. Dynamic table references are rejected. */
@@ -307,16 +310,24 @@ static void quic_step(struct dpi_probes *ps,unsigned index,uint64_t now,dpi_prob
     for(unsigned i=0;i<p->remote_count;++i){int result=SSL_read(p->remote[i],buffer,sizeof(buffer));
         if(result<=0){int error=SSL_get_error(p->remote[i],result);
             if(error!=SSL_ERROR_WANT_READ&&error!=SSL_ERROR_WANT_WRITE&&error!=SSL_ERROR_ZERO_RETURN){complete(ps,index,now,fn,ctx,false);return;}}}
-    for(unsigned operations=0;operations<8;++operations){int result=SSL_read(p->stream,buffer,sizeof(buffer));
+    for(unsigned operations=0;operations<8;++operations){
+        size_t want=sizeof(buffer);
+        if(ps->sample&&65536-p->body_bytes<want)want=(size_t)(65536-p->body_bytes);
+        int result=SSL_read(p->stream,buffer,(int)want);
         if(result<=0){int error=SSL_get_error(p->stream,result);
             if(error==SSL_ERROR_WANT_READ||error==SSL_ERROR_WANT_WRITE){quic_interest(p);return;}
             bool finished=error==SSL_ERROR_ZERO_RETURN&&dpi_h3_finished(&p->h3);
             if(!finished&&error==SSL_ERROR_ZERO_RETURN&&p->h3.frames)p->failure=DPI_PROBE_FAILURE_APPLICATION;
             complete(ps,index,now,fn,ctx,finished);return;}
+        if(ps->sample&&(p->sample_wire+=(unsigned)result)>98304){complete(ps,index,now,fn,ctx,false);return;}
         if(dpi_h3_feed(&p->h3,buffer,(size_t)result)){
             printf("event=h3-frame-reject phase=%u type=%" PRIu64 " headers=%zu frames=%u\n",p->h3.phase,p->h3.type,p->h3.header_length,p->h3.frames);fflush(stdout);p->failure=DPI_PROBE_FAILURE_APPLICATION;complete(ps,index,now,fn,ctx,false);return;}
         p->headers_done=p->h3.final_headers;p->status=p->headers_done?p->h3.status:0;
+        if(p->h3.body_bytes>p->body_bytes)p->last_body_ms=now;
         p->body_bytes=p->h3.body_bytes;
+        if(ps->sample&&p->headers_done&&p->body_bytes>=65536){
+            p->sample_prefix=true;complete(ps,index,now,fn,ctx,true);return;
+        }
     }
     quic_interest(p);
 }
@@ -333,7 +344,9 @@ int dpi_probes_timeout(const struct dpi_probes *ps,int maximum) {
 }
 void dpi_probe_step(struct dpi_probes *ps,unsigned i,short revents,uint64_t now,dpi_probe_fn fn,void *ctx) {
     struct dpi_probe *p=&ps->legs[i];if(p->stage==DPI_PROBE_UNUSED)return;
-    if(now>=p->leg.deadline_ms){p->failure=DPI_PROBE_FAILURE_TIMEOUT;complete(ps,i,now,fn,ctx,false);return;}
+    if(now>=p->leg.deadline_ms||(ps->sample&&
+       (((p->stage==DPI_PROBE_CONNECT||p->stage==DPI_PROBE_TLS)&&p->leg.deadline_ms-now<=2000)||
+        (p->stage==DPI_PROBE_READ&&now-p->last_body_ms>=3000)))){p->failure=DPI_PROBE_FAILURE_TIMEOUT;complete(ps,i,now,fn,ctx,false);return;}
     if(revents&(POLLNVAL|POLLERR)){complete(ps,i,now,fn,ctx,false);return;}
     if(p->stage==DPI_PROBE_STUN){
         if(!p->request_sent){ssize_t sent=send(p->fd,p->request,p->request_length,MSG_DONTWAIT);
@@ -376,14 +389,18 @@ void dpi_probe_step(struct dpi_probes *ps,unsigned i,short revents,uint64_t now,
         }
         if(p->stage==DPI_PROBE_WRITE){int r=SSL_write(p->tls,p->request+p->request_sent,(int)(p->request_length-p->request_sent));
             if(r<=0){if(ssl_retry(p,r))return;complete(ps,i,now,fn,ctx,false);return;}
-            p->request_sent+=(size_t)r;if(p->request_sent<p->request_length)continue;p->stage=DPI_PROBE_READ;p->events=POLLIN;
+            p->request_sent+=(size_t)r;if(p->request_sent<p->request_length)continue;p->stage=DPI_PROBE_READ;p->events=POLLIN;if(ps->sample)p->last_body_ms=now;
         }
-        if(p->stage==DPI_PROBE_READ){uint8_t buffer[2048];int r=SSL_read(p->tls,buffer,sizeof(buffer));
+        if(p->stage==DPI_PROBE_READ){uint8_t buffer[2048];size_t want=sizeof(buffer);
+            if(ps->sample&&65536-p->body_bytes<want)want=(size_t)(65536-p->body_bytes);
+            int r=SSL_read(p->tls,buffer,(int)want);
             if(r<=0){if(ssl_retry(p,r))return;
                 bool closed=SSL_get_error(p->tls,r)==SSL_ERROR_ZERO_RETURN;
                 bool finished=closed&&p->headers_done&&!p->chunked&&!p->length_known;
                 if(closed&&!finished&&(p->headers_done||p->header_length))p->failure=DPI_PROBE_FAILURE_APPLICATION;
                 complete(ps,i,now,fn,ctx,finished);return;}
+            if(ps->sample){p->sample_wire+=(unsigned)r;
+                if(p->sample_wire>98304){complete(ps,i,now,fn,ctx,false);return;}}
             uint64_t before_body=p->body_bytes;
             size_t off=0;
             while(off<(size_t)r&&!p->headers_done){
@@ -394,6 +411,12 @@ void dpi_probe_step(struct dpi_probes *ps,unsigned i,short revents,uint64_t now,
             }
             if(p->headers_done&&off<(size_t)r&&dpi_probe_body(p,buffer+off,(size_t)r-off)){
                 p->failure=DPI_PROBE_FAILURE_APPLICATION;complete(ps,i,now,fn,ctx,false);return;}
+            if(ps->sample&&p->headers_done&&p->body_bytes>=65536){
+                /* A server may ignore Range. This is prefix reachability, not
+                 * full-body proof for the per-target learner. */
+                p->sample_prefix=!(p->chunk_done||(p->length_known&&p->content_length==p->body_bytes));
+                complete(ps,i,now,fn,ctx,true);return;
+            }
             if(p->body_bytes>before_body)p->last_body_ms=now;
             if(p->leg.volume&&p->body_bytes>DPI_TCP_1620_MAX){
                 /* Proof is a verified body crossing the cutoff, not EOF. Keep

@@ -26,6 +26,8 @@ struct dpi_probe {
     bool headers_done, length_known, modification_applied, progress_reported;
     bool chunked,chunk_done;
     unsigned status;
+    bool sample_prefix;
+    unsigned sample_wire; /* only for the bounded background HTTPS sampler */
     unsigned chunk_state,trailer_bytes;
     uint64_t chunk_left;
     size_t chunk_line_length;
@@ -35,7 +37,7 @@ struct dpi_probe {
     char request[768], header[DPI_PROBE_HEADERS];
 };
 struct dpi_probe_resource { char host[254],path[256];uint16_t port; };
-struct dpi_probes { SSL_CTX *tls,*quic; struct dpi_probe legs[DPI_MAX_LEGS];struct dpi_probe_resource resources[4];unsigned resource_count; };
+struct dpi_probes { bool sample; /* bounded public GET / for a background sweep */ SSL_CTX *tls,*quic; struct dpi_probe legs[DPI_MAX_LEGS];struct dpi_probe_resource resources[4];unsigned resource_count; };
 typedef void (*dpi_probe_fn)(void *, const struct dpi_leg *, const struct dpi_probe_result *, bool final, uint64_t now);
 int dpi_probes_init(struct dpi_probes *probes, const char *ca_file);
 /* Operator-provided HTTPS resource, exact authority, bounded idempotent GET.

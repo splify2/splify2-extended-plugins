@@ -159,6 +159,61 @@ static void check_recipe(struct live *l,const struct dpi_target *t,const struct 
     netns_filter=false;
     fragmented(l,t,r,59,true,false,false);
 }
+/* Cold targets take the actual catalog winner, not a restored trial. */
+static void fragmented_presets(void) {
+    static struct live l={.learn=true};
+    dpi_monitor_init(&l.monitor,42);dpi_picker_init(&l.picker);
+    assert(!bg_init(&l.bg,NULL,NULL,6));l.bg.epoch=42;
+    const struct dpi_target t={.host="fresh.test",.family=4,.proto=6,.port=443,.path_epoch=42,
+        .address={192,0,2,2}};
+    const struct {unsigned profile,id;bool prefix;} cases[]={{9,1,true},{1,5,false},{7,4,false}};
+    uint8_t stream[sizeof(output)],frames[2][DPI_BACKEND_PACKET];
+    client_hello(stream,t.host);
+    memcpy(stream+HELLO_BYTES,"\x14\x03\x03\x00\x01\x01",TAIL_BYTES);
+    for(unsigned i=0;i<sizeof(cases)/sizeof(*cases);++i){
+        l.bg.lanes[0].result=(struct bg_result){.profile=cases[i].profile,.ok=1,.total=1,.at=i+1};
+        unsigned group;
+        const struct dpi_recipe *r=bg_default(&l.bg,&t,&group);
+        assert(r&&group==0&&r->id==cases[i].id);
+        for(unsigned blocked=0;blocked<2;++blocked){
+            enum { BOUNDARY=1360 };
+            const bool prefix=cases[i].prefix&&!blocked;
+            netns_filter=prefix;
+            dpi_picker_reset(&l.picker);
+            first_seq=UINT32_MAX-40;verdicts=sends=copies=0;memset(seen,0,sizeof(seen));
+            clock_ms+=70000;
+            if(blocked){
+                /* The ordinary retry interval has elapsed; reason 13 remains active. */
+                dpi_pick_pause(&l.picker,&t,clock_ms-70000);
+                dpi_pick_slot(&l.picker,&t)->evidence=(struct dpi_evidence){
+                    .reason=DPI_R_TCP_1620,.until_ms=clock_ms+10000};
+            }
+            input[0]=(struct dpi_nfq_packet){.id=1,.flow_id=clock_ms,.tracked=true,.payload=frames[0],
+                .length=segment(frames[0],stream,BOUNDARY,first_seq,t.port)};
+            input[1]=(struct dpi_nfq_packet){.id=2,.flow_id=clock_ms,.tracked=true,.payload=frames[1],
+                .length=segment(frames[1],stream+BOUNDARY,sizeof(stream)-BOUNDARY,first_seq+BOUNDARY,t.port)};
+            unsigned slot=input[0].flow_id%128;
+            uint64_t modified=l.modified;
+            submit(&l,0);
+            assert(verdicts==(unsigned)prefix&&sends==(unsigned)prefix&&copies==(prefix?BOUNDARY:0));
+            assert((l.bg_flows[slot].until!=0)==prefix);
+            clock_ms+=3;
+            submit(&l,1);
+            assert(verdicts==3&&sends==1-blocked&&l.modified==modified+1-blocked);
+            assert(copies==sizeof(stream)&&!memcmp(output,stream,sizeof(stream)));
+            for(size_t j=0;j<sizeof(stream);++j)assert(seen[j]==1);
+            assert(!tcp_trials(&l,clock_ms)&&!dpi_pick_exact_prior(&l.picker,&t,clock_ms));
+            if(blocked)assert(!l.bg_flows[slot].until);
+            else{
+                assert(l.bg_flows[slot].id==input[0].flow_id&&l.bg_flows[slot].until);
+                preset_outcome(&l,input[0].flow_id,true,clock_ms);
+                assert(!l.bg_flows[slot].until&&l.bg.lanes[0].observations==1);
+            }
+        }
+    }
+    bg_close(&l.bg);dpi_monitor_free(&l.monitor);dpi_picker_free(&l.picker);
+    puts("live cold TCP presets: split prefix, fake+split and hostfake held, reason 13 skipped");
+}
 int main(void) {
     static struct live l={.learn=true};
     dpi_monitor_init(&l.monitor,42);dpi_picker_init(&l.picker);
@@ -199,5 +254,6 @@ int main(void) {
     fragmented(&l,&video,pool+1,59,true,true,false); /* no complete SNI: don't spend the trial */
     fragmented(&l,&video,pool+1,6,false,false,false); /* only first handshake byte in piece one */
     dpi_monitor_free(&l.monitor);dpi_picker_free(&l.picker);
+    fragmented_presets();
     puts("live held TLS stream reassembly passed");return 0;
 }

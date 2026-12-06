@@ -1,6 +1,6 @@
 {
-  "expires": "2027-01-05T20:08:11Z",
-  "generated": "2026-12-06T20:08:11Z",
+  "expires": "2027-01-05T21:24:28Z",
+  "generated": "2026-12-06T21:24:28Z",
   "mirrors": [
     "https://splify2.github.io/splify2-extended-plugins/",
     "https://cdn.jsdelivr.net/gh/splify2/splify2-extended-plugins@gh-pages/"
@@ -45,6 +45,94 @@
       ],
       "type": "plugin",
       "versions": [
+        {
+          "assets": {
+            "aarch64_cortex-a53": {
+              "installed": 3030601,
+              "path": "recheck/0.3.2/recheck-0.3.2-aarch64_cortex-a53.s2p",
+              "sha256": "e82b2fde93c7a6ce3e4f655ba12e83de0b5b527b2b201cb8b0f3f07a6e34e0ed",
+              "size": 1288428
+            },
+            "aarch64_cortex-a72": {
+              "installed": 3030249,
+              "path": "recheck/0.3.2/recheck-0.3.2-aarch64_cortex-a72.s2p",
+              "sha256": "851adf81991b284fe800818b0d9e1132714896d71e9b4f536664d45161241f25",
+              "size": 1285502
+            },
+            "aarch64_generic": {
+              "installed": 3030246,
+              "path": "recheck/0.3.2/recheck-0.3.2-aarch64_generic.s2p",
+              "sha256": "aaa53d15d56d673dd84f26aaa89b2af25621c92338ec660aa071c1851c7d7b9c",
+              "size": 1288067
+            },
+            "arm_cortex-a7_neon-vfpv4": {
+              "installed": 3066407,
+              "path": "recheck/0.3.2/recheck-0.3.2-arm_cortex-a7_neon-vfpv4.s2p",
+              "sha256": "3030ca1fe62376d7d6aa1f6e6cfbbce104b3ce43f75ee80867f144f059bf8832",
+              "size": 1333421
+            },
+            "arm_cortex-a9": {
+              "installed": 3149444,
+              "path": "recheck/0.3.2/recheck-0.3.2-arm_cortex-a9.s2p",
+              "sha256": "89b51cbd10b3cb9a7756b0ac26efd6ef8926555384582b7e8c5d5caed5a5cc23",
+              "size": 1349816
+            },
+            "arm_cortex-a9_neon": {
+              "installed": 3067121,
+              "path": "recheck/0.3.2/recheck-0.3.2-arm_cortex-a9_neon.s2p",
+              "sha256": "f50c1a29488eb4a91a14c67d56a5c175f54bb1f27f4b7b39638afd13ba9836c5",
+              "size": 1332972
+            },
+            "arm_cortex-a9_vfpv3-d16": {
+              "installed": 3067126,
+              "path": "recheck/0.3.2/recheck-0.3.2-arm_cortex-a9_vfpv3-d16.s2p",
+              "sha256": "c1668b24c13fdf8736d04febab9e8e4c14eeaa432b42c489c631f48f1769de60",
+              "size": 1332974
+            },
+            "mips_24kc": {
+              "installed": 3616871,
+              "path": "recheck/0.3.2/recheck-0.3.2-mips_24kc.s2p",
+              "sha256": "0cda4b378d498a417af984de76672cd17bc96bf1506eab57b1115753d09b5145",
+              "size": 1307952
+            },
+            "mipsel_24kc": {
+              "installed": 3616825,
+              "path": "recheck/0.3.2/recheck-0.3.2-mipsel_24kc.s2p",
+              "sha256": "4110472df8b3521ca2a4dd976e454ccfe005e61424ffcc099ea45e838bf1e3d8",
+              "size": 1302848
+            },
+            "x86_64": {
+              "installed": 3048965,
+              "path": "recheck/0.3.2/recheck-0.3.2-x86_64.s2p",
+              "sha256": "3576710300ee8191b6d71a655726b84e92f50fca36c69659b34b1f3ae7bfe260",
+              "size": 1369312
+            }
+          },
+          "compat": {
+            "splify2-api": "^1.0",
+            "steer-api": "^1.7"
+          },
+          "provides": {
+            "commands": [
+              "recheck-forget",
+              "recheck-info"
+            ],
+            "kinds": [
+              "recheck"
+            ]
+          },
+          "released": "2026-12-06T21:24:28Z",
+          "requires": {
+            "system": [
+              "libopenssl3",
+              "ca-bundle",
+              "kmod-nft-queue",
+              "kmod-nfnetlink-queue",
+              "kmod-nf-conntrack-netlink"
+            ]
+          },
+          "version": "0.3.2"
+        },
         {
           "assets": {
             "aarch64_cortex-a53": {

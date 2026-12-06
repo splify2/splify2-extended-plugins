@@ -22,8 +22,10 @@ typedef void (*dpi_event_fn)(void *, uint64_t flow_id, const struct dpi_target *
 void dpi_monitor_init(struct dpi_monitor *m, uint32_t path_epoch);
 void dpi_monitor_name(struct dpi_monitor *, uint64_t id, const char *host);
 void dpi_monitor_variant(struct dpi_monitor *,uint64_t id,uint8_t variant);
+void dpi_monitor_tls(struct dpi_monitor *,uint64_t id);
 const struct dpi_target *dpi_monitor_target(struct dpi_monitor *,uint64_t id);
-void dpi_monitor_reply_counter(struct dpi_monitor *,uint64_t id,uint64_t packets);
+uint32_t dpi_monitor_volume_bytes(struct dpi_monitor *,uint64_t id,bool reply);
+void dpi_monitor_counter(struct dpi_monitor *,uint64_t id,bool reply,uint64_t packets);
 /* Metadata never creates new flows or reads payload. */
 int dpi_monitor_headers(struct dpi_monitor *,uint64_t id,bool reply,const struct pkt *,uint64_t,dpi_event_fn,void *);
 /* id+direction must come from conntrack adapter. Infrastructure, tunnelled,

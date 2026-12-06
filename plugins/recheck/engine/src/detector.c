@@ -10,9 +10,36 @@ static void inc(uint16_t *v) { if (*v != UINT16_MAX) ++*v; }
 void dpi_flow_init(struct dpi_flow *f, uint64_t now) {
     memset(f, 0, sizeof(*f)); f->first_ms = f->last_ms = now;
 }
+static bool near_cutoff(uint32_t bytes) {
+    return bytes>=DPI_TCP_1620_MIN&&bytes<=DPI_TCP_1620_MAX;
+}
+static void volume_observe(struct dpi_flow *f,const struct pkt *p,bool reply,uint64_t now) {
+    struct dpi_tcp_progress *tx=&f->volume[reply],*rx=&f->volume[!reply];
+    if(p->tcp_flags&PKT_F_SYN){if(reply?!f->synack:!f->syn)tx->base=p->seq+1;return;}
+    if(!f->synack || !(p->tcp_flags&PKT_F_ACK))return;
+    if(rx->acked<=DPI_TCP_1620_MAX){
+        int32_t ack=(int32_t)(p->ack-rx->base);
+        if(ack>=0&&(uint32_t)ack>=rx->acked){
+            rx->open=p->win!=0;
+            if((uint32_t)ack>rx->acked){rx->acked=(uint32_t)ack;rx->progress_ms=now;rx->repeats=0;}
+        }
+    }
+    if(p->pl_len&&tx->acked<=DPI_TCP_1620_MAX){
+        int32_t end=(int32_t)(p->seq+(uint32_t)p->pl_len-tx->base);
+        if(end<=0||(uint32_t)end<=tx->acked)return;
+        if((uint32_t)end>tx->high){tx->high=(uint32_t)end;tx->progress_ms=now;tx->repeats=0;}
+        else if(p->seq==tx->last_seq&&(uint32_t)end==tx->last_end){if(tx->repeats<2)++tx->repeats;}
+        else {tx->repeats=0;tx->progress_ms=now;} /* possibly a new out-of-order range */
+        tx->last_seq=p->seq;tx->last_end=(uint32_t)end;
+    }
+}
+static bool volume_stalled(const struct dpi_tcp_progress *v,uint64_t idle,uint64_t now) {
+    return near_cutoff(v->acked)&&v->open&&v->high>v->acked&&v->repeats>=2&&elapsed(now,v->progress_ms)>=idle;
+}
 void dpi_observe(struct dpi_flow *f, const struct pkt *p, bool reply, uint64_t now) {
     if (now < f->last_ms) return; /* no unsigned-time underflow, no stale snapshots */
     f->last_ms = now;
+    if(p->proto==6&&f->tcp_1620)volume_observe(f,p,reply,now);
     if (reply) {
         inc(&f->packets_in); f->last_in_ms = now;
         if (p->pl_len) {
@@ -27,6 +54,7 @@ void dpi_observe(struct dpi_flow *f, const struct pkt *p, bool reply, uint64_t n
         }
         if (p->tcp_flags & PKT_F_RST) f->rst_ttl = p->ttl;
     } else {
+        inc(&f->packets_out);
         if(f->synack&&(p->tcp_flags&PKT_F_ACK)){
             int32_t progress=(int32_t)(p->ack-f->server_base);
             if(progress>0&&(uint32_t)progress<=4u*1024*1024&&(uint32_t)progress>f->acked_in)
@@ -64,7 +92,23 @@ enum dpi_signal dpi_detect(struct dpi_flow *f, const struct dpi_detector_config 
                  ((f->quic_tx >= 2 && elapsed(now, f->first_ms) >= c->quic_ms) ||
                   (f->quic_tx >= 1 && elapsed(now, f->first_ms) >= threshold(DPI_QUIC_PTO_MS, c->quic_ms, 2))))
             signal = DPI_QUIC_SILENT;
+        else if (c->tcp_1620&&f->client_tls&&!f->observation_gap&&!f->original_gap&&
+                 volume_stalled(&f->volume[1],threshold(DPI_TCP_1620_IDLE_MS,f->rtt_ms,4),now))
+            signal=DPI_TCP_1620;
+        else if (c->tcp_1620&&f->client_tls&&!f->observation_gap&&!f->original_gap&&
+                 volume_stalled(&f->volume[0],threshold(DPI_TCP_1620_IDLE_MS,f->rtt_ms,4),now))
+            signal=DPI_TCP_1620_UPLOAD;
+        /* Whole-tail drops can be invisible on this side of the path. Only an
+         * opt-in control can tell a completely ACKed prefix from keep-alive. */
+        else if(c->tcp_1620_check&&f->client_tls&&!f->volume_checked&&!f->original_gap&&!f->observation_gap&&
+                f->demand&&f->last_payload>=c->full_payload_min&&f->volume[1].open&&
+                near_cutoff(f->volume[1].acked)&&f->volume[1].acked==f->volume[1].high&&
+                elapsed(now,f->volume[1].progress_ms)>=threshold(DPI_TCP_1620_IDLE_MS,f->rtt_ms,4)){
+            f->volume_checked=true;
+            return DPI_TCP_1620_CHECK;
+        }
         else if (c->freeze_packets_min && !f->observation_gap && f->synack && f->demand && f->server_payload &&
+                 !(c->tcp_1620&&f->client_tls&&near_cutoff(f->volume[1].acked)) &&
                  f->client_window_open && f->packets_in >= c->freeze_packets_min &&
                  f->packets_in <= c->freeze_packets_max && f->last_payload >= c->full_payload_min &&
                  (!c->freeze_bytes_min||(f->acked_in>=c->freeze_bytes_min&&f->acked_in<=c->freeze_bytes_max))&&
@@ -74,6 +118,7 @@ enum dpi_signal dpi_detect(struct dpi_flow *f, const struct dpi_detector_config 
     return signal; /* suspicion only: never widen to ASN or reset user flow */
 }
 const char *dpi_signal_name(enum dpi_signal signal) {
-    static const char *names[] = {"none", "syn-silent", "syn-rst", "tls-silent", "tls-rst", "quic-silent", "freeze"};
+    static const char *names[] = {"none", "syn-silent", "syn-rst", "tls-silent", "tls-rst", "quic-silent", "freeze",
+        "tcp-1620", "tcp-1620", "tcp-1620-check"};
     return (unsigned)signal < sizeof(names) / sizeof(*names) ? names[signal] : "unknown";
 }

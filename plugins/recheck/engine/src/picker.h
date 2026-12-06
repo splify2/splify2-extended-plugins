@@ -36,7 +36,8 @@ struct dpi_target {
 /* Цифры стабильны: часть формата DPI9 и события probe-evidence. */
 enum dpi_reason { DPI_R_NONE, DPI_R_HANDSHAKE_ONLY, DPI_R_UNSUITABLE, DPI_R_HTTP_STATUS,
     DPI_R_SHORT_BODY, DPI_R_UNMODIFIED, DPI_R_CERTIFICATE, DPI_R_TIMEOUT, DPI_R_TRANSPORT,
-    DPI_R_APPLICATION, DPI_R_DIRECT_BODY, DPI_R_CONFIRMED, DPI_R_CONTROL_UNAVAILABLE };
+    DPI_R_APPLICATION, DPI_R_DIRECT_BODY, DPI_R_CONFIRMED, DPI_R_CONTROL_UNAVAILABLE,
+    DPI_R_TCP_1620, DPI_R_TCP_1620_UNVERIFIED, DPI_R_TCP_1620_CONFIRMED };
 bool dpi_target_equal(const struct dpi_target *,const struct dpi_target *);
 struct dpi_evidence {
     enum dpi_reason reason;
@@ -72,6 +73,7 @@ struct dpi_leg {
     struct dpi_recipe recipe;
     uint64_t deadline_ms;
     bool used;
+    bool volume; /* bounded HTTPS GET for the TCP 16–20 class */
 };
 struct dpi_family_prior {
     struct dpi_family_prior *next;
@@ -117,6 +119,8 @@ struct dpi_probe_result {
     bool certificate_ok;
     bool reply_correlated; /* typed UDP transaction, never a certificate claim */
     bool body_complete; /* message framing finished, regardless of HTTP status */
+    bool volume_ok; /* verified 2xx body exceeded the TCP 16–20 threshold */
+    bool volume_stalled; /* timeout with a partial 2xx body and no recent progress */
     uint64_t handshake_ms; /* verified before the probe deadline, even if HTTP later times out */
     uint64_t unique_bytes; /* decrypted application bytes, not packet counters */
 };
@@ -173,6 +177,7 @@ void dpi_pick_discovery_failed(struct dpi_picker *,const struct dpi_target *,con
 const struct dpi_recipe *dpi_pick_exact_prior(const struct dpi_picker *,const struct dpi_target *,uint64_t now_ms);
 /* One expired exact TCP candidate trial per 10 s. Caller bounds concurrent
  * trials and proves actual application / correlated server progress. */
+const struct dpi_recipe *dpi_pick_trial_candidate(const struct dpi_picker *,const struct dpi_target *,uint64_t now_ms);
 const struct dpi_recipe *dpi_pick_trial(struct dpi_picker *,const struct dpi_target *,uint64_t now_ms);
 /* Lower-confidence, correlated progress on the original UDP flow. No body/
  * certificate claim, no family aggregation, short-lived exact decision. */

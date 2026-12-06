@@ -21,7 +21,8 @@ int dpi_backend_cut(const uint8_t *,size_t,const struct dpi_recipe *,size_t cut,
 int dpi_backend_reset(const struct pkt *,const uint8_t client[16],uint16_t port,struct dpi_generated *);
 int dpi_backend_hello(const uint8_t *,size_t,const struct dpi_recipe *,const uint8_t *record,size_t record_length,uint32_t sequence,size_t cut,size_t extension_cut,struct dpi_batch *);
 int dpi_backend_record(const uint8_t *,size_t,const struct dpi_recipe *,const uint8_t *record,size_t record_length,uint32_t sequence,struct dpi_batch *);
-int dpi_backend_tail(const uint8_t *,size_t,size_t offset,struct dpi_batch *);
+/* Append a real TCP suffix without clearing the already-built record batch. */
+int dpi_backend_append_tail(const uint8_t *,size_t,size_t offset,struct dpi_batch *);
 /* Public checksum helper for controlled packet tests, input must parse as L3. */
 int dpi_packet_checksums(uint8_t *packet, size_t length);
 /* Одна сборка UDP-пакета, затем побайтовые копии; оригинал не заменяется. */

@@ -76,10 +76,19 @@ void dpi_monitor_name(struct dpi_monitor *m,uint64_t id,const char *host) {
     struct dpi_slot *s=find(m,id);if(s&&!s->target.host[0])memcpy(s->target.host,host,n+1);
 }
 void dpi_monitor_variant(struct dpi_monitor *m,uint64_t id,uint8_t variant) {struct dpi_slot *s=find(m,id);if(s)s->target.variant=variant;}
+void dpi_monitor_tls(struct dpi_monitor *m,uint64_t id) {struct dpi_slot *s=find(m,id);if(s)s->flow.client_tls=true;}
 const struct dpi_target *dpi_monitor_target(struct dpi_monitor *m,uint64_t id){struct dpi_slot *s=find(m,id);return s?&s->target:NULL;}
-void dpi_monitor_reply_counter(struct dpi_monitor *m,uint64_t id,uint64_t packets){
+uint32_t dpi_monitor_volume_bytes(struct dpi_monitor *m,uint64_t id,bool reply){
+    struct dpi_slot *s=find(m,id);return s?s->flow.volume[reply].acked:0;
+}
+void dpi_monitor_counter(struct dpi_monitor *m,uint64_t id,bool reply,uint64_t packets){
     struct dpi_slot *s=find(m,id);
-    if(s&&packets>(uint64_t)s->flow.packets_in+1)s->flow.observation_gap=true;
+    if(!s)return;
+    uint16_t seen=reply?s->flow.packets_in:s->flow.packets_out;
+    if(packets>(uint64_t)seen+1){
+        if(reply)s->flow.observation_gap=true;
+        else s->flow.original_gap=true;
+    }
 }
 int dpi_monitor_headers(struct dpi_monitor *m,uint64_t id,bool reply,const struct pkt *p,uint64_t now,dpi_event_fn event,void *ctx){
     struct dpi_slot *s=find(m,id);if(!s)return 0;
@@ -102,6 +111,8 @@ int dpi_monitor_packet(struct dpi_monitor *m, uint64_t id, bool reply,
         if (p.kind == PL_TLS_CH) pkt_sni(&p, s->target.host, sizeof(s->target.host));
         else if (p.kind == PL_HTTP_REQ) pkt_http_host(&p, s->target.host, sizeof(s->target.host));
     }
+    if(!reply&&p.kind==PL_TLS_CH)s->flow.client_tls=true;
+    s->flow.tcp_1620=m->config.tcp_1620;
     dpi_observe(&s->flow, &p, reply, now); emit(m, s, now, event, ctx); return 0;
 }
 void dpi_monitor_tick(struct dpi_monitor *m, uint64_t now, dpi_event_fn event, void *ctx) {

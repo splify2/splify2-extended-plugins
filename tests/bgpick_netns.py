@@ -83,7 +83,8 @@ def inside(tmp):
                         time.sleep(.1)
                     assert not state['running'] and state['sites']['name'] == 'split-midsld', state
                     assert state['youtube']['name'] == 'direct' and state['sites']['ok'] == 1, state
-                    assert hits == {b'sites.test': 3, b'media.test': 3}, hits
+                    # A perfect result skips all remaining profiles in that lane.
+                    assert hits == {b'sites.test': 2, b'media.test': 1}, hits
                     result = sp.check_output(['curl','-sS','--noproxy','*','--max-time','4','--cacert',str(cert),
                                               '--resolve','fresh.test:443:127.0.0.1','https://fresh.test/'])
                     assert result == b'good' and hits[b'fresh.test'] == 1

@@ -16,10 +16,18 @@
 #include <time.h>
 #include <unistd.h>
 
-/* Profile zero is the control and wins ties. All segments carry original bytes. */
-static const struct { const char *name; struct dpi_recipe recipe; } profiles[BG_PROFILES]={
-    {"direct",{0}}, {"split-midsld",{.id=1,.count=1,.mods={{.kind=DPI_MOD_SPLIT,.repeats=1}}}},
-    {"split-sniext",{.id=0x80000031u,.count=1,.mods={{.kind=DPI_MOD_SPLIT,.repeats=1,.position=DPI_POS_SNIEXT}}}}
+/* Stable tie order per lane. All active shapes conserve the original bytes. */
+struct profile { const char *name; struct dpi_recipe recipe; };
+static const struct profile direct={"direct",{0}},
+    midsld={"split-midsld",{.id=1,.count=1,.mods={{.kind=DPI_MOD_SPLIT,.repeats=1}}}},
+    sniext={"split-sniext",{.id=0x80000031u,.count=1,.mods={{.kind=DPI_MOD_SPLIT,.repeats=1,.position=DPI_POS_SNIEXT}}}},
+    disorder={"disorder-midsld",{.id=2,.count=1,.mods={{.kind=DPI_MOD_DISORDER,.repeats=1}}}},
+    endhost={"yv-endhost",{.id=DPI_YV_ENDHOST,.count=1,.mods={{.kind=DPI_MOD_DISORDER,.repeats=1,.position=DPI_POS_ENDHOST}}}},
+    qsplit={"quic-split",{.id=102,.count=1,.mods={{.kind=DPI_MOD_QUIC_SPLIT,.repeats=1}}}},
+    qdisorder={"quic-disorder",{.id=103,.count=1,.mods={{.kind=DPI_MOD_QUIC_DISORDER,.repeats=1}}}};
+static const struct profile *const catalog[BG_LANES][6]={
+    {&direct,&midsld,&sniext,&disorder}, {&direct,&midsld,&sniext,&disorder,&endhost},
+    {&direct,&qsplit,&qdisorder}, {&direct,&qsplit,&qdisorder}
 };
 static const char *const defaults[][BG_HOSTS]={
     {"discord.com","rutracker.org","www.gosuslugi.ru","instagram.com","facebook.com","ntc.party","nalog.ru","lkfl2.nalog.ru","rutube.ru","nnmclub.to","rutor.info","openwrt.org","x.com","forum.ru-board.com","play.google.com","downloads.openwrt.org","raw.githubusercontent.com","esia.gosuslugi.ru"},
@@ -66,8 +74,9 @@ static bool valid_host(const char *s){
     }
     return alpha;
 }
-int bg_init(struct bgpick *b,SSL_CTX *tls,const char *file,unsigned hours){
-    memset(b,0,sizeof(*b));b->pipe=-1;b->hours=hours;b->probes.tls=tls;b->probes.sample=true;
+int bg_init(struct bgpick *b,const struct dpi_probes *contexts,const char *file,unsigned hours){
+    memset(b,0,sizeof(*b));b->pipe=-1;b->hours=hours;b->probes.sample=true;
+    if(contexts){b->probes.tls=contexts->tls;b->probes.quic=contexts->quic;}
     for(unsigned i=0;i<DPI_MAX_LEGS;++i)b->probes.legs[i].fd=-1;
     for(unsigned g=0;g<2;++g)for(unsigned i=0;i<BG_HOSTS&&defaults[g][i];++i){strcpy(b->group[g].hosts[i],defaults[g][i]);++b->group[g].count;}
     if(!file)return 0;
@@ -127,19 +136,26 @@ static void finish(struct bgpick *b){
 }
 void bg_reset(struct bgpick *b,uint64_t now){
     finish(b);b->due=now>b->earliest?now:b->earliest;
-    for(unsigned g=0;g<2;++g){b->group[g].result=(struct bg_result){0};b->group[g].observations=0;}
+    memset(b->lanes,0,sizeof(b->lanes));
 }
 void bg_close(struct bgpick *b){finish(b);if(b->resolver>0)while(waitpid(b->resolver,NULL,0)<0&&errno==EINTR){}b->resolver=0;}
 static void advance(struct bgpick *b,bool ok,uint64_t now){
-    b->score[b->g][b->profile]+=ok;b->pace=now+200;
-    if(++b->h<count(b,b->g))return;
-    b->h=0;if(++b->profile<BG_PROFILES)return;
-    b->profile=0;if(++b->g<2)return;
-    for(unsigned g=0;g<2;++g){struct bg_group *v=&b->group[g];unsigned best=0;
-        for(unsigned p=1;p<BG_PROFILES;++p)if(b->score[g][p]>b->score[g][best])best=p;
-        v->result=(struct bg_result){best,b->score[g][best],count(b,g),(uint64_t)time(NULL)};
-        v->observations=0;v->offset=(v->offset+count(b,g))%v->count;
-    }
+    unsigned n=count(b,b->lane%BG_GROUPS);
+    struct bg_result *best=&b->pending[b->lane];
+    b->score+=ok;++b->h;b->pace=now+200;
+    /* Later profiles lose ties. Prune only when even all remaining successes
+     * cannot win; a missing first DNS reply is not grounds for elimination. */
+    if(b->h<n&&(!b->profile||b->score+n-b->h>best->ok))return;
+    if(!b->profile||b->score>best->ok)*best=(struct bg_result){b->profile,b->score,n,0};
+    b->score=b->h=0;
+    ++b->profile;
+    if(best->ok<n&&catalog[b->lane][b->profile])return;
+    b->profile=0;
+    unsigned lanes=b->probes.quic?BG_LANES:BG_GROUPS;
+    if(++b->lane<lanes)return;
+    uint64_t at=(uint64_t)time(NULL);
+    for(unsigned i=0;i<lanes;++i){b->pending[i].at=at;b->lanes[i].result=b->pending[i];b->lanes[i].observations=0;}
+    for(unsigned g=0;g<BG_GROUPS;++g){struct bg_group *v=&b->group[g];v->offset=(v->offset+count(b,g))%v->count;}
     finish(b);
 }
 static void sample_result(void *ctx,const struct dpi_leg *leg,const struct dpi_probe_result *r,bool final,uint64_t now){
@@ -149,12 +165,13 @@ static void sample_result(void *ctx,const struct dpi_leg *leg,const struct dpi_p
 void bg_tick(struct bgpick *b,uint64_t now,uint32_t epoch,const char *iface,uint32_t mark,bool busy,short events){
     if(b->resolver>0&&waitpid(b->resolver,NULL,WNOHANG)==b->resolver)b->resolver=0;
     if(!b->hours)return;
+    if(b->epoch!=epoch){if(b->running||b->lanes[0].result.at)bg_reset(b,now);b->epoch=epoch;}
     if(!b->running){
         if(busy||now<b->due||b->resolver>0)return;
         b->earliest=now+BG_COOLDOWN;b->due=now+(uint64_t)b->hours*3600000;
         if(resolve_start(b,epoch))return;
-        b->running=true;b->end=now+180000;b->pace=now;b->attempts=b->packets=b->g=b->h=b->profile=0;
-        memset(b->score,0,sizeof(b->score));return;
+        b->running=true;b->end=now+BG_ROUND_MS;b->pace=now;b->attempts=b->packets=b->lane=b->h=b->profile=b->score=0;
+        memset(b->pending,0,sizeof(b->pending));return;
     }
     if(now>=b->end||b->packets>=BG_PACKET_LIMIT){finish(b);return;}
     if(b->resolving){struct addr a[2][BG_SAMPLE];ssize_t n=read(b->pipe,a,sizeof(a));
@@ -167,18 +184,22 @@ void bg_tick(struct bgpick *b,uint64_t now,uint32_t epoch,const char *iface,uint
     if(busy){if(p->stage!=DPI_PROBE_UNUSED)dpi_probe_cancel(&b->probes,0);return;}
     if(p->stage!=DPI_PROBE_UNUSED){dpi_probe_step(&b->probes,0,events,now,sample_result,b);return;}
     if(now<b->pace)return;
-    if(++b->attempts>24){finish(b);return;}
-    struct dpi_leg leg={.target=b->targets[b->g][b->h],.recipe=profiles[b->profile].recipe,.deadline_ms=now+6000};
-    if(!leg.target.family||dpi_probe_start(&b->probes,&leg,iface,mark)<0)advance(b,false,now);
+    if(++b->attempts>BG_ATTEMPT_LIMIT){finish(b);return;}
+    struct dpi_leg leg={.target=b->targets[b->lane%BG_GROUPS][b->h],.recipe=catalog[b->lane][b->profile]->recipe,.deadline_ms=now+6000};
+    if(b->lane>=BG_GROUPS){leg.target.proto=17;leg.target.variant=1;}
+    if(!leg.target.family||!dpi_recipe_target_allowed(&leg.recipe,&leg.target)||dpi_probe_start(&b->probes,&leg,iface,mark)<0)advance(b,false,now);
     else ++b->started;
 }
 const struct dpi_recipe *bg_default(const struct bgpick *b,const struct dpi_target *t,unsigned *group){
-    if(!b->hours||t->proto!=6||t->port!=443||!t->host[0])return NULL;
-    *group=yv(b,t->host);const struct bg_result *r=&b->group[*group].result;
-    return r->ok?&profiles[r->profile].recipe:NULL;
+    bool quic=t->proto==17&&t->variant==1;
+    if(!b->hours||t->path_epoch!=b->epoch||(!quic&&t->proto!=6)||t->port!=443||!t->host[0])return NULL;
+    *group=(quic?BG_GROUPS:0)+yv(b,t->host);
+    const struct bg_result *r=&b->lanes[*group].result;
+    const struct dpi_recipe *recipe=&catalog[*group][r->profile]->recipe;
+    return r->ok&&dpi_recipe_target_allowed(recipe,t)?recipe:NULL;
 }
 void bg_health(struct bgpick *b,unsigned g,uint64_t host,bool ok,uint64_t now){
-    struct bg_group *v=&b->group[g];if(!v->result.ok||b->running)return;
+    struct bg_lane *v=&b->lanes[g];if(!v->result.ok||b->running)return;
     unsigned n=v->observations<8?v->observations:8,i=0;
     for(;i<n;++i)if(v->health[i].host==host)break;
     if(i==n)i=(v->observations++)%8;
@@ -189,13 +210,17 @@ void bg_health(struct bgpick *b,unsigned g,uint64_t host,bool ok,uint64_t now){
     /* At least 25 percentage points below the last measured fraction. */
     if(4*successes*v->result.total+n*v->result.total<=4*n*v->result.ok){uint64_t next=now>b->earliest?now:b->earliest;if(next<b->due)b->due=next;}
 }
+static void result_json(const struct bgpick *b,unsigned lane,char *dst,size_t cap){
+    const struct bg_result *r=&b->lanes[lane].result;
+    char name[40]="null";
+    if(r->ok)snprintf(name,sizeof(name),"\"%s\"",catalog[lane][r->profile]->name);
+    snprintf(dst,cap,"{\"name\":%s,\"ok\":%u,\"total\":%u,\"at\":%" PRIu64 "}",name,r->ok,r->total,r->at);
+}
 int bg_json(const struct bgpick *b,char *dst,size_t cap){
-    const struct bg_result *s=&b->group[0].result,*y=&b->group[1].result;
-    const char *phase=!b->hours?"disabled":!b->running?"idle":b->resolving?"dns":b->g?"youtube":"sites";
-#define RESULT "{\"name\":%s,\"ok\":%u,\"total\":%u,\"at\":%" PRIu64 "}"
-    char a[40]="null",z[40]="null";
-    if(s->ok)snprintf(a,sizeof(a),"\"%s\"",profiles[s->profile].name);
-    if(y->ok)snprintf(z,sizeof(z),"\"%s\"",profiles[y->profile].name);
-    return snprintf(dst,cap,"{\"sites\":" RESULT ",\"youtube\":" RESULT ",\"running\":%s,\"phase\":\"%s\"}",a,s->ok,s->total,s->at,z,y->ok,y->total,y->at,b->running?"true":"false",phase);
-#undef RESULT
+    const char *phase=!b->hours?"disabled":!b->running?"idle":b->resolving?"dns":
+        (const char *[]){"sites","youtube","quic-sites","quic-youtube"}[b->lane];
+    char r[BG_LANES][112],q[256]="null";
+    for(unsigned i=0;i<BG_LANES;++i)result_json(b,i,r[i],sizeof(r[i]));
+    if(b->probes.quic)snprintf(q,sizeof(q),"{\"sites\":%s,\"youtube\":%s}",r[2],r[3]);
+    return snprintf(dst,cap,"{\"sites\":%s,\"youtube\":%s,\"quic\":%s,\"running\":%s,\"phase\":\"%s\"}",r[0],r[1],q,b->running?"true":"false",phase);
 }

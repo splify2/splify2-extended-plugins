@@ -47,7 +47,7 @@ test: build/test-bgpick build/test-core build/test-native build/test-path build/
 	./build/test-panel
 	./build/steer-dpi-replay < tests/tls-silent.replay
 sanitize: | build
-	$(CC) $(CPPFLAGS) -O1 -g -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined $(PROBE_SRC) tests/test_bgpick.c $(TLS_FLAGS) -o build/test-bgpick-sanitize
+	$(CC) $(CPPFLAGS) -O1 -g -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined $(PROBE_SRC) src/composer.c tests/test_bgpick.c $(TLS_FLAGS) -o build/test-bgpick-sanitize
 	./build/test-bgpick-sanitize
 	$(CC) $(CPPFLAGS) -O1 -g -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined $(LIBSRC) tests/test_core.c -o build/test-sanitize
 	./build/test-sanitize
@@ -122,8 +122,8 @@ panel-test: build/test-panel
 build/test-panel: $(LIBSRC) $(QUIC_CRYPTO) src/bgpick.c src/probe.c src/live.c tests/test_panel.c $(wildcard src/*.h) | build
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(LIBSRC) $(QUIC_CRYPTO) src/bgpick.c src/probe.c tests/test_panel.c $(LDFLAGS) $(TLS_FLAGS) -o $@
 
-build/test-bgpick: $(PROBE_SRC) tests/test_bgpick.c src/bgpick.c $(wildcard src/*.h) | build
-	$(CC) $(CPPFLAGS) $(CFLAGS) $(PROBE_SRC) tests/test_bgpick.c $(TLS_FLAGS) -o $@
+build/test-bgpick: $(PROBE_SRC) src/composer.c tests/test_bgpick.c src/bgpick.c $(wildcard src/*.h) | build
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(PROBE_SRC) src/composer.c tests/test_bgpick.c $(TLS_FLAGS) -o $@
 .PHONY: bgpick-netns-test
 bgpick-netns-test: live
 	python3 tests/bgpick_netns.py

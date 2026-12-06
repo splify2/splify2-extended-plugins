@@ -199,12 +199,12 @@ static void applied_reply(struct live *l,uint64_t id,uint64_t now) {
 /* Preset trials are NOT exact winners and must not consume per-target trial slots. */
 static void preset_flow(struct live *l,uint64_t id,const char *host,unsigned g,uint64_t now){
     unsigned i=id%128;l->bg_flows[i].id=id;l->bg_flows[i].host=dpi_tag_hash(host,strlen(host),0);
-    l->bg_flows[i].group=g;l->bg_flows[i].generation=l->bg.group[g].result.at;l->bg_flows[i].until=now+10000;
+    l->bg_flows[i].group=g;l->bg_flows[i].generation=l->bg.lanes[g].result.at;l->bg_flows[i].until=now+10000;
 }
 static void preset_outcome(struct live *l,uint64_t id,bool ok,uint64_t now){
     unsigned i=id%128;if(!l->bg_flows[i].until||l->bg_flows[i].id!=id)return;
     unsigned g=l->bg_flows[i].group;
-    if(now<=l->bg_flows[i].until&&l->bg_flows[i].generation==l->bg.group[g].result.at)
+    if(now<=l->bg_flows[i].until&&l->bg_flows[i].generation==l->bg.lanes[g].result.at)
         bg_health(&l->bg,g,l->bg_flows[i].host,ok,now);
     l->bg_flows[i].until=0;
 }
@@ -636,7 +636,7 @@ static bool signal_quiet(struct live *l,const struct dpi_target *t,enum dpi_sign
     l->signal_tag[slot]=tag;l->signal_log_ms[slot]=now;return false;
 }
 static void signal_event(void *ctx,uint64_t id,const struct dpi_target *t,enum dpi_signal signal,uint64_t started,uint64_t now) {
-    struct live *l=ctx;if(signal!=DPI_NONE){++l->signals;if(t->proto==6)preset_outcome(l,id,false,now);}
+    struct live *l=ctx;if(signal!=DPI_NONE){++l->signals;preset_outcome(l,id,false,now);}
     /* Header watcher is initially observational: a bulk signature is not
      * permission to reset or replay an application connection. */
     if(signal==DPI_FREEZE&&(!l->watch_active||!dpi_probe_resource_known(&l->probes,t))){
@@ -859,14 +859,14 @@ static void udp_tick(struct live *l,uint64_t now) {
  * datagrams each; expiry accepts originals and never extends the deadline. */
 static int quic_accept_batch(struct live *l,const struct dpi_nfq_packet *q,bool probe,const struct pkt *packet) {
     unsigned count=l->batch.count;
-    if(!count)return NF_ACCEPT;
+    if(!count||(probe&&!preset_batch_allowed(l,packet,count)))return NF_ACCEPT;
     bool replace=l->batch.drop_original;
     if(replace)--l->batch.count; /* Backend order: fakes, then one replacement. */
     if(l->batch.count&&raw_send(l,&l->batch,q->mark)){++l->send_errors;return NF_ACCEPT;}
     l->batch.count=count;
     if(replace){const struct dpi_generated *original=&l->batch.packets[count-1];
         if(dpi_nfq_replace(&l->queue,q->id,original->data,original->length)){++l->send_errors;return NF_ACCEPT;}}
-    if(probe)dpi_probe_applied(&l->probes,packet);
+    if(probe)mark_applied(l,packet);
     ++l->modified;l->generated+=count;
     return replace?DPI_NFQ_DEFER:NF_ACCEPT;
 }
@@ -994,6 +994,7 @@ static int queued(void *ctx,const struct dpi_nfq_packet *q) {
         if(quic.session)id=(UINT64_C(1)<<63)|quic.session->generation;
         if(!probe&&!q->reply&&quic.host&&quic.host[0]){
             dpi_monitor_name(&l->monitor,id,quic.host);dpi_monitor_variant(&l->monitor,id,quic.session->version==DPI_QUIC_V1?1:2);}
+        if(!probe&&q->reply&&quic.correlated_reply)preset_outcome(l,id,true,now);
         if(!probe&&((!q->reply&&quic.opened)||(q->reply&&quic.correlated_reply)))
             dpi_monitor_packet(&l->monitor,id,q->reply,q->payload,q->length,now,signal_event,l);
         if(!probe&&!q->reply&&quic.host&&quic.host[0]){
@@ -1015,7 +1016,7 @@ static int queued(void *ctx,const struct dpi_nfq_packet *q) {
         if(quic.session)t.variant=quic.session->version==DPI_QUIC_V1?1:2;
         memcpy(t.address,packet.dst,16);strcpy(t.host,host);const struct dpi_cache_entry *cached=dpi_pick_cached(&l->picker,&t,now);
         if(cached)recipe=&cached->winner;
-        else if(name.record&&l->learn&&!dpi_pick_exact_prior(&l->picker,&t,now)&&
+        else if((name.record||quic.opened)&&l->learn&&!dpi_pick_exact_prior(&l->picker,&t,now)&&
                 (recipe=bg_default(&l->bg,&t,&group))!=NULL){
             preset=(int)group;
             if(!recipe->count)preset_flow(l,id,host,group,now);
@@ -1060,7 +1061,11 @@ static int queued(void *ctx,const struct dpi_nfq_packet *q) {
             host,recipe->id,id,generated>0?"modify":"pass",packet.pl_len,packet.kind,name.record_length,name.cut);fflush(stdout);
     }
     if(generated<0){++l->unsupported;return NF_ACCEPT;}if(!generated)return NF_ACCEPT;
-    if(packet.proto==17)return quic_accept_batch(l,q,probe,&probe_packet);
+    if(packet.proto==17){
+        int verdict=quic_accept_batch(l,q,probe,&probe_packet);
+        if(preset>=0&&verdict==DPI_NFQ_DEFER)preset_flow(l,id,host,(unsigned)preset,now);
+        return verdict;
+    }
     if(probe&&!preset_batch_allowed(l,&probe_packet,l->batch.count))return NF_ACCEPT;
     if(raw_send(l,&l->batch,q->mark)){++l->send_errors;return NF_ACCEPT;}
     if(probe)mark_applied(l,&probe_packet);
@@ -1173,7 +1178,7 @@ static int panel_command(struct live *l,int fd) {
     if(read(fd,&op,1)!=1)return -1;
     if(op=='I'){
         /* Legacy helpers scan four integers and ignore the rest of the line. */
-        char json[320];bg_json(&l->bg,json,sizeof(json));
+        char json[640];bg_json(&l->bg,json,sizeof(json));
         return dprintf(fd,"%" PRIu64 " %" PRIu64 " %" PRIu64 " %" PRIu64 " %s\n",
             l->queue.received,l->watch.received,l->queue.verdicts+l->watch.verdicts,l->probes_started+l->bg.started,json);
     }
@@ -1267,7 +1272,7 @@ int main(int argc,char **argv) {
     if(dpi_probes_init(&l.probes,ca)){fprintf(stderr,"TLS trust initialization failed\n");return 1;}
     for(unsigned i=0;i<resource_count;++i)if(dpi_probe_resource_add(&l.probes,resources[i])){
         fprintf(stderr,"invalid probe resource\n");dpi_probes_close(&l.probes);return 2;}
-    if(bg_init(&l.bg,l.probes.tls,preset_file,l.learn?preset_hours:0)){perror("preset domains");return 2;}
+    if(bg_init(&l.bg,&l.probes,preset_file,l.learn?preset_hours:0)){perror("preset domains");return 2;}
     if(dpi_raw_open(&l.raw,skip,l.interface)){perror("raw sockets");dpi_probes_close(&l.probes);return 1;}
     if(dpi_nfq_open_ex(&l.queue,(uint16_t)queue,65535,queue_length,!strict)){perror("NFQUEUE");dpi_raw_close(&l.raw);dpi_probes_close(&l.probes);return 1;}
     printf("event=queue-mode mode=%s cache_limit=%" PRIu64 " family_limit=%" PRIu64 " predict_limit=%" PRIu64 "\n",strict?"strict":"fail-open",cache_limit,family_limit,predict_limit);fflush(stdout);
@@ -1304,7 +1309,7 @@ int main(int argc,char **argv) {
         for(unsigned i=0;i<DPI_MAX_LEGS;++i)fds[i+1]=(struct pollfd){.fd=l.probes.legs[i].fd,.events=l.probes.legs[i].events};
         fds[3+DPI_MAX_LEGS]=(struct pollfd){.fd=panel,.events=POLLIN};
         fds[4+DPI_MAX_LEGS]=(struct pollfd){.fd=l.bg.probes.legs[0].fd,.events=l.bg.probes.legs[0].events};
-        int ret=poll(fds,5+DPI_MAX_LEGS,dpi_probes_timeout(&l.probes,20));if(ret<0){if(errno==EINTR)continue;perror("poll");exit_code=1;break;}
+        int ret=poll(fds,5+DPI_MAX_LEGS,dpi_probes_timeout(&l.bg.probes,dpi_probes_timeout(&l.probes,20)));if(ret<0){if(errno==EINTR)continue;perror("poll");exit_code=1;break;}
         if(fds[3+DPI_MAX_LEGS].revents && panel_command(&l,panel)<0){close(panel);panel=-1;}
         /* Prefix and header queues can become ready together. Drain at most
          * the queue bound before headers so a reply counter does not mistake

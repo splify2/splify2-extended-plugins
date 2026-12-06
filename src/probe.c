@@ -289,7 +289,7 @@ static void quic_step(struct dpi_probes *ps,unsigned index,uint64_t now,dpi_prob
             p->request_sent+=(size_t)result;if(p->request_sent<p->request_length){quic_interest(p);return;}}
         if(!p->request_fin){int result=SSL_stream_conclude(p->stream,0);
             if(result!=1){if(quic_retry(p,p->stream,result))return;complete(ps,index,now,fn,ctx,false);return;}p->request_fin=true;}
-        p->stage=DPI_PROBE_READ;
+        p->stage=DPI_PROBE_READ;p->last_body_ms=now;
     }
     /* Servers may open control and QPACK streams. Bounded drain, never used
      * as application-body evidence. Dynamic table references are rejected. */
@@ -299,16 +299,24 @@ static void quic_step(struct dpi_probes *ps,unsigned index,uint64_t now,dpi_prob
     for(unsigned i=0;i<p->remote_count;++i){int result=SSL_read(p->remote[i],buffer,sizeof(buffer));
         if(result<=0){int error=SSL_get_error(p->remote[i],result);
             if(error!=SSL_ERROR_WANT_READ&&error!=SSL_ERROR_WANT_WRITE&&error!=SSL_ERROR_ZERO_RETURN){complete(ps,index,now,fn,ctx,false);return;}}}
-    for(unsigned operations=0;operations<8;++operations){int result=SSL_read(p->stream,buffer,sizeof(buffer));
+    for(unsigned operations=0;operations<8;++operations){
+        size_t want=sizeof(buffer);
+        if(ps->sample&&65536-p->body_bytes<want)want=(size_t)(65536-p->body_bytes);
+        int result=SSL_read(p->stream,buffer,(int)want);
         if(result<=0){int error=SSL_get_error(p->stream,result);
             if(error==SSL_ERROR_WANT_READ||error==SSL_ERROR_WANT_WRITE){quic_interest(p);return;}
             bool finished=error==SSL_ERROR_ZERO_RETURN&&dpi_h3_finished(&p->h3);
             if(!finished&&error==SSL_ERROR_ZERO_RETURN&&p->h3.frames)p->failure=DPI_PROBE_FAILURE_APPLICATION;
             complete(ps,index,now,fn,ctx,finished);return;}
+        if(ps->sample&&(p->sample_wire+=(unsigned)result)>98304){complete(ps,index,now,fn,ctx,false);return;}
         if(dpi_h3_feed(&p->h3,buffer,(size_t)result)){
             printf("event=h3-frame-reject phase=%u type=%" PRIu64 " headers=%zu frames=%u\n",p->h3.phase,p->h3.type,p->h3.header_length,p->h3.frames);fflush(stdout);p->failure=DPI_PROBE_FAILURE_APPLICATION;complete(ps,index,now,fn,ctx,false);return;}
         p->headers_done=p->h3.final_headers;p->status=p->headers_done?p->h3.status:0;
+        if(p->h3.body_bytes>p->body_bytes)p->last_body_ms=now;
         p->body_bytes=p->h3.body_bytes;
+        if(ps->sample&&p->headers_done&&p->body_bytes>=65536){
+            p->sample_prefix=true;complete(ps,index,now,fn,ctx,true);return;
+        }
     }
     quic_interest(p);
 }

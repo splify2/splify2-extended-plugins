@@ -82,7 +82,7 @@ def inside(binary):
             applied=subprocess.run(['nft','-f','-'],input=nft,text=True,capture_output=True)
             if applied.returncode:raise RuntimeError(applied.stderr)
             logs=[];measurements={}
-            base=[str(binary),'--queue','321','--skip-mark','0x40000000',
+            base=[str(binary),'--preset-hours','0','--queue','321','--skip-mark','0x40000000',
                   '--probe-mark','0x01000000','--probe-route-mark','0x00100000','--interface','lo','--ca',str(cert)]
             state=tmp/'cache'
             log=tmp/'live.log';proc=None;output=None

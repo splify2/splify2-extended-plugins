@@ -136,6 +136,8 @@ rc_args() {  # WAN-УСТРОЙСТВО
     set -- --queue "$RECHECK_QUEUE" --watch-queue "$RECHECK_WATCH" --skip-mark 0xe0000000 --probe-mark 0x1000 \
         --interface "$1" --state "$(rc_state_path)" --learn \
         --path-file "$RECHECK_RUN/$RECHECK_QUEUE.path" --pid-file "$RECHECK_RUN/$RECHECK_QUEUE.pid"
+    set -- "$@" --preset-hours "$(rc_get preset_hours 6)"
+    [ ! -f /etc/recheck/preset-domains.conf ] || set -- "$@" --preset-domains /etc/recheck/preset-domains.conf
     [ -r /etc/ssl/certs/ca-certificates.crt ] && set -- "$@" --ca /etc/ssl/certs/ca-certificates.crt
     [ "$(rc_get strict 0)" = 1 ] && set -- "$@" --strict
     for _k in cache family predict; do

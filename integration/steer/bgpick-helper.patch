@@ -1,0 +1,117 @@
+diff --git a/plugins/recheck/kinds/recheck.schema.json b/plugins/recheck/kinds/recheck.schema.json
+index 35a1de0..4b80be4 100644
+--- a/plugins/recheck/kinds/recheck.schema.json
++++ b/plugins/recheck/kinds/recheck.schema.json
+@@ -1,6 +1,7 @@
+ {
+   "type": "object", "additionalProperties": false,
+   "properties": {
++    "preset-hours": {"type":"integer", "minimum":0,"maximum":168,"default":6},
+     "interface": {"type":"string","pattern":"^[A-Za-z0-9_][A-Za-z0-9_.:-]{0,14}$", "x-example":"wan0"},
+     "persist": {"type":"boolean", "default":false},
+     "strict": {"type":"boolean", "default":false},
+diff --git a/tools/recheck-helper/main.go b/tools/recheck-helper/main.go
+index 0b34da7..6605c6d 100644
+--- a/tools/recheck-helper/main.go
++++ b/tools/recheck-helper/main.go
+@@ -24,6 +24,7 @@ import (
+ )
+ 
+ type options struct {
++	PresetHours           *int `json:"preset-hours"`
+ 	Interface, CA, Priors string
+ 	Strict, Persist       bool
+ 	Watch                 bool     `json:"watch-active"`
+@@ -50,6 +51,9 @@ type config struct {
+ var resource = regexp.MustCompile(`^https://([A-Za-z0-9.-]{1,253})(:([0-9]{1,5}))?(/[^#[:space:]]*)$`)
+ 
+ func (o options) check() error {
++	if o.PresetHours != nil && (*o.PresetHours < 0 || *o.PresetHours > 168) {
++		return errors.New("preset-hours: 0..168")
++	}
+ 	if o.Watch && len(o.Resources) == 0 {
+ 		return errors.New("watch-active требует probe-resource")
+ 	}
+@@ -204,6 +208,17 @@ func (c config) args(base string) ([]string, error) {
+ 	if k.CA != "" {
+ 		a = append(a, "--ca", k.CA)
+ 	}
++	if k.PresetHours != nil {
++		a = append(a, "--preset-hours", strconv.Itoa(*k.PresetHours))
++	}
++	if c.Paths.Conf != "" {
++		path := filepath.Join(c.Paths.Conf, "preset-domains.conf")
++		if _, err := os.Stat(path); err == nil {
++			a = append(a, "--preset-domains", path)
++		} else if !os.IsNotExist(err) {
++			return nil, err
++		}
++	}
+ 	return append(a, "--panel-fd3", "--state", c.checkpoint()), nil
+ }
+ func (c config) checkpoint() string {
+diff --git a/tools/recheck-helper/panel.go b/tools/recheck-helper/panel.go
+index d11863e..79a3be5 100644
+--- a/tools/recheck-helper/panel.go
++++ b/tools/recheck-helper/panel.go
+@@ -72,8 +72,21 @@ type engineStatus struct {
+ 	Ready bool `json:"ready"`
+ 	pathState
+ }
++type presetScore struct {
++	Name  *string `json:"name"`
++	OK    uint32  `json:"ok"`
++	Total uint32  `json:"total"`
++	At    int64   `json:"at"`
++}
++type presetInfo struct {
++	Sites   presetScore `json:"sites"`
++	YouTube presetScore `json:"youtube"`
++	Running bool        `json:"running"`
++	Phase   string      `json:"phase"`
++}
+ type info struct {
+-	Output string `json:"output"`
++	Presets *presetInfo `json:"presets,omitempty"`
++	Output  string      `json:"output"`
+ 	engineStatus
+ 	Counters   counters     `json:"counters"`
+ 	CountersAt int64        `json:"counters_at"`
+@@ -561,6 +574,12 @@ func (p *panel) handle(c io.Reader, engine io.Writer, r *bufio.Reader, cfg confi
+ 	if n, _ := fmt.Sscan(line, &v.Counters.Prefix, &v.Counters.Watch, &v.Counters.Verdicts, &v.Counters.Probes); n != 4 {
+ 		return unavailable
+ 	}
++	if fields := strings.Fields(line); len(fields) == 5 {
++		var presets presetInfo
++		if json.Unmarshal([]byte(fields[4]), &presets) == nil && presets.Phase != "" {
++			v.Presets = &presets
++		}
++	}
+ 	v.Sites, v.SavedAt, e = readSites(cfg.checkpoint(), v.Epoch, at)
+ 	if e != nil {
+ 		// A missing, old or rejected checkpoint must not hide live counters.
+diff --git a/tools/recheck-helper/panel_test.go b/tools/recheck-helper/panel_test.go
+index 7a20553..5bea52e 100644
+--- a/tools/recheck-helper/panel_test.go
++++ b/tools/recheck-helper/panel_test.go
+@@ -320,6 +320,20 @@ func TestPanelRoundTrip(t *testing.T) {
+ 	})
+ }
+ 
++func TestPresetInfo(t *testing.T) {
++	var p panel
++	p.setStatus(engineStatus{Ready: true})
++	cfg := config{}
++	cfg.Paths.State = t.TempDir()
++	cfg.Output.Name = "example"
++	line := `0 0 0 0 {"sites":{"name":"split-midsld","ok":2,"total":3,"at":123},"youtube":{"name":"direct","ok":3,"total":3,"at":123},"running":false,"phase":"idle"}`
++	var engine bytes.Buffer
++	v, ok := p.handle(strings.NewReader("I"), &engine, bufio.NewReader(strings.NewReader(line+"\n")), cfg).(info)
++	if !ok || v.Presets == nil || v.Presets.Sites.Name == nil || *v.Presets.Sites.Name != "split-midsld" || v.Presets.YouTube.OK != 3 {
++		t.Fatal(v)
++	}
++}
++
+ func checkPanelRoundTrip(t *testing.T, d string, epoch uint32, pid int, call func(string) string) {
+ 	t.Helper()
+ 	got := call("info")

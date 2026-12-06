@@ -1,0 +1,201 @@
+#define _GNU_SOURCE
+#include "bgpick.h"
+#include <arpa/inet.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <inttypes.h>
+#include <netdb.h>
+#include <signal.h>
+#include <stdio.h>
+#include <string.h>
+#include <strings.h>
+#include <sys/resource.h>
+#include <sys/syscall.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <time.h>
+#include <unistd.h>
+
+/* Profile zero is the control and wins ties. All segments carry original bytes. */
+static const struct { const char *name; struct dpi_recipe recipe; } profiles[BG_PROFILES]={
+    {"direct",{0}}, {"split-midsld",{.id=1,.count=1,.mods={{.kind=DPI_MOD_SPLIT,.repeats=1}}}},
+    {"split-sniext",{.id=0x80000031u,.count=1,.mods={{.kind=DPI_MOD_SPLIT,.repeats=1,.position=DPI_POS_SNIEXT}}}}
+};
+static const char *const defaults[][BG_HOSTS]={
+    {"discord.com","rutracker.org","www.gosuslugi.ru","instagram.com","facebook.com","ntc.party","nalog.ru","lkfl2.nalog.ru","rutube.ru","nnmclub.to","rutor.info","openwrt.org","x.com","forum.ru-board.com","play.google.com","downloads.openwrt.org","raw.githubusercontent.com","esia.gosuslugi.ru"},
+    {
+        "youtube.com","i.ytimg.com","manifest.googlevideo.com",
+        "youtu.be","i9.ytimg.com","yt3.ggpht.com",
+        "yt4.ggpht.com","googleapis.com","jnn-pa.googleapis.com",
+        "googleusercontent.com","signaler-pa.youtube.com","youtubei.googleapis.com",
+        "yt3.googleusercontent.com","rr4---sn-4g5e6nze.googlevideo.com","rr4---sn-5go7yner.googlevideo.com",
+        "rr4---sn-q4flrnsl.googlevideo.com","rr5---sn-n8v7knez.googlevideo.com","rr2---sn-q4fl6ndl.googlevideo.com",
+        "rr1---sn-q4fl6n6y.googlevideo.com","rr1---sn-aj5go5-53.googlevideo.com","rr1---sn-4axm-n8vs.googlevideo.com",
+        "rr14---sn-n8v7kn7r.googlevideo.com","rr16---sn-axq7sn76.googlevideo.com","rr4---sn-jvhnu5g-c35d.googlevideo.com",
+        "rr1---sn-8ph2xajvh-5xge.googlevideo.com","rr1---sn-xguxaxjvh-gufl.googlevideo.com","rr1---sn-gvnuxaxjvh-jx3z.googlevideo.com",
+        "rr1---sn-gvnuxaxjvh-jx3l.googlevideo.com","rr1---sn-gvnuxaxjvh-o8ge.googlevideo.com","rr5---sn-gvnuxaxjvh-n8vk.googlevideo.com",
+        "rr10---sn-gvnuxaxjvh-304z.googlevideo.com","rr12---sn-gvnuxaxjvh-bvwz.googlevideo.com","rr3---sn-ug5onuxaxjvh-n8v6.googlevideo.com",
+        "rr1---sn-ug5onuxaxjvh-p5ge.googlevideo.com","rr1---sn-ug5onuxaxjvh-p3ul.googlevideo.com","rr1---sn-ug5onuxaxjvh-n8v6.googlevideo.com",
+        "rr1---sn-u5uuxaxjvhg0-ocje.googlevideo.com"
+    }
+};
+static bool suffix(const char *host,const char *root){
+    size_t n=strlen(host),r=strlen(root);if(n&&host[n-1]=='.')--n;
+    return n>=r&&(n==r||host[n-r-1]=='.')&&!strncasecmp(host+n-r,root,r);
+}
+static bool yv(const struct bgpick *b,const char *s){
+    static const char *const roots[]={"googlevideo.com","ytimg.com","youtube.com","youtu.be","youtube-nocookie.com","ggpht.com","yt3.googleusercontent.com","youtubei.googleapis.com","jnn-pa.googleapis.com"};
+    for(unsigned i=0;i<sizeof(roots)/sizeof(*roots);++i)if(suffix(s,roots[i]))return true;
+    for(unsigned i=0;i<b->group[1].count;++i){
+        const char *entry=b->group[1].hosts[i];
+        /* An apex in ZM's test URLs need not own every Google API / user subdomain. */
+        if(!b->group[1].custom&&(!strcmp(entry,"googleapis.com")||!strcmp(entry,"googleusercontent.com"))){
+            if(!strcasecmp(s,entry))return true;
+        }else if(suffix(s,entry))return true;
+    }
+    return false;
+}
+static bool valid_host(const char *s){
+    size_t len=strlen(s);if(!len||len>253||!strchr(s,'.'))return false;
+    unsigned label=0;bool alpha=false;
+    for(size_t i=0;i<=len;++i){char c=s[i];
+        if(!c||c=='.'){if(!label||s[i-1]=='-')return false;label=0;continue;}
+        if(c>='a'&&c<='z')alpha=true;
+        else if(!(c>='0'&&c<='9')&&(c!='-'||!label))return false;
+        if(++label>63)return false;
+    }
+    return alpha;
+}
+int bg_init(struct bgpick *b,SSL_CTX *tls,const char *file,unsigned hours){
+    memset(b,0,sizeof(*b));b->pipe=-1;b->hours=hours;b->probes.tls=tls;b->probes.sample=true;
+    for(unsigned i=0;i<DPI_MAX_LEGS;++i)b->probes.legs[i].fd=-1;
+    for(unsigned g=0;g<2;++g)for(unsigned i=0;i<BG_HOSTS&&defaults[g][i];++i){strcpy(b->group[g].hosts[i],defaults[g][i]);++b->group[g].count;}
+    if(!file)return 0;
+    int fd=open(file,O_RDONLY|O_CLOEXEC|O_NOFOLLOW|O_NONBLOCK);if(fd<0)return -1;
+    struct stat st;if(fstat(fd,&st)||!S_ISREG(st.st_mode)||st.st_size>32768){close(fd);errno=EINVAL;return -1;}
+    FILE *f=fdopen(fd,"r");if(!f){close(fd);return -1;}
+    bool seen[2]={false,false};char line[320];unsigned lines=0;
+    while(fgets(line,sizeof(line),f)){
+        char group[12],host[254],extra;
+        if(++lines>256||(!strchr(line,'\n')&&!feof(f)))goto bad;
+        if(sscanf(line," %c",&extra)!=1||extra=='#')continue;
+        if(sscanf(line,"%11s %253s %c",group,host,&extra)!=2||!valid_host(host))goto bad;
+        unsigned g=!strcmp(group,"youtube");if(!g&&strcmp(group,"sites"))goto bad;
+        struct bg_group *v=&b->group[g];if(!seen[g]){v->count=0;v->custom=seen[g]=true;}
+        for(unsigned j=0;j<v->count;++j)if(!strcmp(v->hosts[j],host))goto bad;
+        if(v->count==BG_HOSTS)goto bad;
+        strcpy(v->hosts[v->count++],host);
+    }
+    if(ferror(f))goto bad;
+    return fclose(f);
+bad: fclose(f);errno=EINVAL;return -1;
+}
+static unsigned count(const struct bgpick *b,unsigned g){return b->group[g].count<BG_SAMPLE?b->group[g].count:BG_SAMPLE;}
+struct addr {uint8_t family,bytes[16];};
+/* One bounded pipe write (< PIPE_BUF); no DNS, disk I/O or wait for DNS on the NFQUEUE thread. */
+static int resolve_start(struct bgpick *b,uint32_t epoch){
+    for(unsigned g=0;g<2;++g)for(unsigned i=0;i<count(b,g);++i){struct bg_group *v=&b->group[g];
+        struct dpi_target *t=&b->targets[g][i];*t=(struct dpi_target){.proto=6,.port=443,.path_epoch=epoch};
+        strcpy(t->host,v->hosts[(v->offset+i)%v->count]);}
+    int fd[2];if(pipe2(fd,O_CLOEXEC|O_NONBLOCK))return -1;
+    pid_t pid=fork();if(pid<0){close(fd[0]);close(fd[1]);return -1;}
+    if(!pid){
+        if(dup2(fd[1],3)<0)_exit(1);
+#ifdef SYS_close_range
+        if(syscall(SYS_close_range,4u,~0u,0u)<0)
+#endif
+        {long max=sysconf(_SC_OPEN_MAX);for(int i=4;i<max;++i)close(i);}
+        signal(SIGALRM,SIG_DFL);alarm(25);(void)setpriority(PRIO_PROCESS,0,15);
+        struct addr a[2][BG_SAMPLE]={0};
+        for(unsigned g=0;g<2;++g)for(unsigned i=0;i<count(b,g);++i){
+            struct addrinfo hints={.ai_socktype=SOCK_STREAM},*result;char fqdn[256];
+            snprintf(fqdn,sizeof(fqdn),"%s.",b->targets[g][i].host);
+            if(getaddrinfo(fqdn,NULL,&hints,&result))continue;
+            for(struct addrinfo *r=result;r;r=r->ai_next){struct addr *dst=&a[g][i];
+                if(r->ai_family==AF_INET){dst->family=4;memcpy(dst->bytes,&((struct sockaddr_in*)r->ai_addr)->sin_addr,4);break;}
+                if(r->ai_family==AF_INET6){dst->family=6;memcpy(dst->bytes,&((struct sockaddr_in6*)r->ai_addr)->sin6_addr,16);break;}}
+            freeaddrinfo(result);
+        }
+        _exit(write(3,a,sizeof(a))==(ssize_t)sizeof(a)?0:1);
+    }
+    close(fd[1]);b->pipe=fd[0];b->resolver=pid;b->resolving=true;return 0;
+}
+static void finish(struct bgpick *b){
+    if(b->resolving){close(b->pipe);b->pipe=-1;if(b->resolver>0)kill(b->resolver,SIGKILL);}
+    if(b->running)dpi_probe_cancel(&b->probes,0);
+    b->resolving=b->running=false;
+}
+void bg_reset(struct bgpick *b,uint64_t now){
+    finish(b);b->due=now>b->earliest?now:b->earliest;
+    for(unsigned g=0;g<2;++g){b->group[g].result=(struct bg_result){0};b->group[g].observations=0;}
+}
+void bg_close(struct bgpick *b){finish(b);if(b->resolver>0)while(waitpid(b->resolver,NULL,0)<0&&errno==EINTR){}b->resolver=0;}
+static void advance(struct bgpick *b,bool ok,uint64_t now){
+    b->score[b->g][b->profile]+=ok;b->pace=now+200;
+    if(++b->h<count(b,b->g))return;
+    b->h=0;if(++b->profile<BG_PROFILES)return;
+    b->profile=0;if(++b->g<2)return;
+    for(unsigned g=0;g<2;++g){struct bg_group *v=&b->group[g];unsigned best=0;
+        for(unsigned p=1;p<BG_PROFILES;++p)if(b->score[g][p]>b->score[g][best])best=p;
+        v->result=(struct bg_result){best,b->score[g][best],count(b,g),(uint64_t)time(NULL)};
+        v->observations=0;v->offset=(v->offset+count(b,g))%v->count;
+    }
+    finish(b);
+}
+static void sample_result(void *ctx,const struct dpi_leg *leg,const struct dpi_probe_result *r,bool final,uint64_t now){
+    if(final)advance(ctx,r->certificate_ok&&r->exchange_ok&&r->status>=200&&r->status<=599&&
+        r->status!=451&&(!leg->recipe.count||r->modification_applied),now);
+}
+void bg_tick(struct bgpick *b,uint64_t now,uint32_t epoch,const char *iface,uint32_t mark,bool busy,short events){
+    if(b->resolver>0&&waitpid(b->resolver,NULL,WNOHANG)==b->resolver)b->resolver=0;
+    if(!b->hours)return;
+    if(!b->running){
+        if(busy||now<b->due||b->resolver>0)return;
+        b->earliest=now+BG_COOLDOWN;b->due=now+(uint64_t)b->hours*3600000;
+        if(resolve_start(b,epoch))return;
+        b->running=true;b->end=now+180000;b->pace=now;b->attempts=b->packets=b->g=b->h=b->profile=0;
+        memset(b->score,0,sizeof(b->score));return;
+    }
+    if(now>=b->end||b->packets>=BG_PACKET_LIMIT){finish(b);return;}
+    if(b->resolving){struct addr a[2][BG_SAMPLE];ssize_t n=read(b->pipe,a,sizeof(a));
+        if(n<0&&(errno==EAGAIN||errno==EINTR))return;
+        if(n!=sizeof(a)){finish(b);return;}
+        close(b->pipe);b->pipe=-1;b->resolving=false;
+        for(unsigned g=0;g<2;++g)for(unsigned i=0;i<count(b,g);++i){b->targets[g][i].family=a[g][i].family;memcpy(b->targets[g][i].address,a[g][i].bytes,16);}
+    }
+    struct dpi_probe *p=&b->probes.legs[0];
+    if(busy){if(p->stage!=DPI_PROBE_UNUSED)dpi_probe_cancel(&b->probes,0);return;}
+    if(p->stage!=DPI_PROBE_UNUSED){dpi_probe_step(&b->probes,0,events,now,sample_result,b);return;}
+    if(now<b->pace)return;
+    if(++b->attempts>24){finish(b);return;}
+    struct dpi_leg leg={.target=b->targets[b->g][b->h],.recipe=profiles[b->profile].recipe,.deadline_ms=now+6000};
+    if(!leg.target.family||dpi_probe_start(&b->probes,&leg,iface,mark)<0)advance(b,false,now);
+    else ++b->started;
+}
+const struct dpi_recipe *bg_default(const struct bgpick *b,const struct dpi_target *t,unsigned *group){
+    if(!b->hours||t->proto!=6||t->port!=443||!t->host[0])return NULL;
+    *group=yv(b,t->host);const struct bg_result *r=&b->group[*group].result;
+    return r->ok?&profiles[r->profile].recipe:NULL;
+}
+void bg_health(struct bgpick *b,unsigned g,uint64_t host,bool ok,uint64_t now){
+    struct bg_group *v=&b->group[g];if(!v->result.ok||b->running)return;
+    unsigned n=v->observations<8?v->observations:8,i=0;
+    for(;i<n;++i)if(v->health[i].host==host)break;
+    if(i==n)i=(v->observations++)%8;
+    v->health[i].host=host;v->health[i].ok=ok;
+    if(v->observations<4)return;
+    n=v->observations<8?v->observations:8;unsigned successes=0;
+    for(i=0;i<n;++i)successes+=v->health[i].ok;
+    /* At least 25 percentage points below the last measured fraction. */
+    if(4*successes*v->result.total+n*v->result.total<=4*n*v->result.ok){uint64_t next=now>b->earliest?now:b->earliest;if(next<b->due)b->due=next;}
+}
+int bg_json(const struct bgpick *b,char *dst,size_t cap){
+    const struct bg_result *s=&b->group[0].result,*y=&b->group[1].result;
+    const char *phase=!b->hours?"disabled":!b->running?"idle":b->resolving?"dns":b->g?"youtube":"sites";
+#define RESULT "{\"name\":%s,\"ok\":%u,\"total\":%u,\"at\":%" PRIu64 "}"
+    char a[40]="null",z[40]="null";
+    if(s->ok)snprintf(a,sizeof(a),"\"%s\"",profiles[s->profile].name);
+    if(y->ok)snprintf(z,sizeof(z),"\"%s\"",profiles[y->profile].name);
+    return snprintf(dst,cap,"{\"sites\":" RESULT ",\"youtube\":" RESULT ",\"running\":%s,\"phase\":\"%s\"}",a,s->ok,s->total,s->at,z,y->ok,y->total,y->at,b->running?"true":"false",phase);
+#undef RESULT
+}

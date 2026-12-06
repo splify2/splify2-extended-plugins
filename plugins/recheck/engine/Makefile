@@ -18,10 +18,10 @@ build/%.o: src/%.c $(wildcard src/*.h vendor/zapret2/*.h vendor/rfc/*.h) | build
 build/tcp_options.o: $(VENDOR) | build
 	$(CC) $(CPPFLAGS) $(CFLAGS) -c $(VENDOR) -o $@
 live: build/steer-dpi-live
-build/steer-dpi-live: $(LIBSRC) $(QUIC_CRYPTO) src/probe.c src/live.c $(wildcard src/*.h vendor/zapret2/*.h vendor/rfc/*.h) | build
-	$(CC) $(CPPFLAGS) $(CFLAGS) $(LIBSRC) $(QUIC_CRYPTO) src/probe.c src/live.c $(LDFLAGS) $(TLS_FLAGS) -o $@
+build/steer-dpi-live: $(LIBSRC) $(QUIC_CRYPTO) src/bgpick.c src/probe.c src/live.c $(wildcard src/*.h vendor/zapret2/*.h vendor/rfc/*.h) | build
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(LIBSRC) $(QUIC_CRYPTO) src/bgpick.c src/probe.c src/live.c $(LDFLAGS) $(TLS_FLAGS) -o $@
 live-sanitize: | build
-	$(CC) $(CPPFLAGS) -O1 -g -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined $(LIBSRC) $(QUIC_CRYPTO) src/probe.c src/live.c $(TLS_FLAGS) -o build/steer-dpi-live-sanitize
+	$(CC) $(CPPFLAGS) -O1 -g -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined $(LIBSRC) $(QUIC_CRYPTO) src/bgpick.c src/probe.c src/live.c $(TLS_FLAGS) -o build/steer-dpi-live-sanitize
 netns-test: live
 	python3 tests/live_netns.py
 watch-netns-test: live
@@ -38,7 +38,8 @@ build/test-core: $(LIBSRC) tests/test_core.c $(wildcard src/*.h vendor/zapret2/*
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(LIBSRC) tests/test_core.c $(LDFLAGS) -o $@
 build/test-native: $(LIBSRC) tests/test_native.c $(wildcard src/*.h vendor/zapret2/*.h vendor/rfc/*.h) | build
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(LIBSRC) tests/test_native.c $(LDFLAGS) -o $@
-test: build/test-core build/test-native build/test-path build/test-probe build/test-panel build/test-held build/steer-dpi-replay
+test: build/test-bgpick build/test-core build/test-native build/test-path build/test-probe build/test-panel build/test-held build/steer-dpi-replay
+	./build/test-bgpick
 	./build/test-core
 	./build/test-native
 	./build/test-path
@@ -47,15 +48,17 @@ test: build/test-core build/test-native build/test-path build/test-probe build/t
 	./build/test-held
 	./build/steer-dpi-replay < tests/tls-silent.replay
 sanitize: | build
+	$(CC) $(CPPFLAGS) -O1 -g -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined $(PROBE_SRC) src/composer.c tests/test_bgpick.c $(TLS_FLAGS) -o build/test-bgpick-sanitize
+	./build/test-bgpick-sanitize
 	$(CC) $(CPPFLAGS) -O1 -g -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined $(LIBSRC) tests/test_core.c -o build/test-sanitize
 	./build/test-sanitize
 	$(CC) $(CPPFLAGS) -O1 -g -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined $(LIBSRC) tests/test_native.c -o build/test-native-sanitize
 	./build/test-native-sanitize
 	$(CC) $(CPPFLAGS) -O1 -g -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined $(PROBE_SRC) tests/test_probe.c $(TLS_FLAGS) -o build/test-probe-sanitize
 	./build/test-probe-sanitize
-	$(CC) $(CPPFLAGS) -O1 -g -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined $(LIBSRC) $(QUIC_CRYPTO) src/probe.c tests/test_panel.c $(TLS_FLAGS) -o build/test-panel-sanitize
+	$(CC) $(CPPFLAGS) -O1 -g -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined $(LIBSRC) $(QUIC_CRYPTO) src/bgpick.c src/probe.c tests/test_panel.c $(TLS_FLAGS) -o build/test-panel-sanitize
 	./build/test-panel-sanitize
-	$(CC) $(CPPFLAGS) -O1 -g -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined $(LIBSRC) $(QUIC_CRYPTO) src/probe.c tests/test_held.c $(TLS_FLAGS) -o build/test-held-sanitize
+	$(CC) $(CPPFLAGS) -O1 -g -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined $(LIBSRC) $(QUIC_CRYPTO) src/bgpick.c src/probe.c tests/test_held.c $(TLS_FLAGS) -o build/test-held-sanitize
 	./build/test-held-sanitize
 clean:
 	rm -rf build
@@ -119,7 +122,13 @@ hot-bench: build/hot-bench
 .PHONY: panel-test
 panel-test: build/test-panel
 	./build/test-panel
-build/test-panel: $(LIBSRC) $(QUIC_CRYPTO) src/probe.c src/live.c tests/test_panel.c $(wildcard src/*.h) | build
-	$(CC) $(CPPFLAGS) $(CFLAGS) $(LIBSRC) $(QUIC_CRYPTO) src/probe.c tests/test_panel.c $(LDFLAGS) $(TLS_FLAGS) -o $@
-build/test-held: $(LIBSRC) $(QUIC_CRYPTO) src/probe.c src/live.c tests/test_held.c $(wildcard src/*.h) | build
-	$(CC) $(CPPFLAGS) $(CFLAGS) $(LIBSRC) $(QUIC_CRYPTO) src/probe.c tests/test_held.c $(LDFLAGS) $(TLS_FLAGS) -o $@
+build/test-panel: $(LIBSRC) $(QUIC_CRYPTO) src/bgpick.c src/probe.c src/live.c tests/test_panel.c $(wildcard src/*.h) | build
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(LIBSRC) $(QUIC_CRYPTO) src/bgpick.c src/probe.c tests/test_panel.c $(LDFLAGS) $(TLS_FLAGS) -o $@
+build/test-held: $(LIBSRC) $(QUIC_CRYPTO) src/bgpick.c src/probe.c src/live.c tests/test_held.c $(wildcard src/*.h) | build
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(LIBSRC) $(QUIC_CRYPTO) src/bgpick.c src/probe.c tests/test_held.c $(LDFLAGS) $(TLS_FLAGS) -o $@
+
+build/test-bgpick: $(PROBE_SRC) src/composer.c tests/test_bgpick.c src/bgpick.c $(wildcard src/*.h) | build
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(PROBE_SRC) src/composer.c tests/test_bgpick.c $(TLS_FLAGS) -o $@
+.PHONY: bgpick-netns-test
+bgpick-netns-test: live
+	python3 tests/bgpick_netns.py

@@ -22,6 +22,39 @@ import time
 ROOT = Path(__file__).resolve().parents[1]
 
 
+def events(text, name):
+    prefix = f'event={name} '
+    return [dict(field.split('=', 1) for field in line[len(prefix):].split() if '=' in field)
+            for line in text.splitlines() if line.startswith(prefix)]
+
+
+def picked(text, event='confirmed', reason=11, status=200, body_bytes=65536):
+    winners = events(text, event)
+    assert len(winners) == 1, text
+    winner = winners[0]
+    assert any(all(row[key] == winner[key] for key in ('ms', 'host', 'ip', 'port', 'recipe')) and
+               (int(row['reason']), int(row['status']), int(row['bytes'])) == (reason, status, body_bytes)
+               for row in events(text, 'probe-evidence')), text
+    return winner
+
+
+def warm_decision(text, recipe, client_started_ms):
+    starts = events(text, 'probe-start')
+    assert starts and starts[0]['recipe'] == recipe, 'cached interaction omitted from re-test: ' + text
+    assert not events(text, 'warm-escalated'), 'warm search escalated before recovery: ' + text
+    winner = picked(text)
+    target_keys = ('host', 'ip', 'port')
+    assert all(starts[0][key] == winner[key] for key in target_keys), text
+    resets = events(text, 'client-reset')
+    assert any(all(reset[key] == winner[key] for key in target_keys)
+               and reset['ms'] == winner['ms'] for reset in resets), text
+    # Both processes use CLOCK_MONOTONIC on Linux. Start before launching
+    # curl, not at tls-silent/probe-start: detection counts against 700 ms.
+    elapsed = int(winner['ms']) - client_started_ms
+    assert 0 <= elapsed <= 700, 'warm TCP decision exceeded budget: ' + text
+    return elapsed
+
+
 def volume_cutoff(binary, tmp, tls, cert):
     """Deliver 18 KiB, then blackhole the tail (including retransmissions)."""
     rules = '''table inet dpi_volume {
@@ -113,8 +146,10 @@ def volume_cutoff(binary, tmp, tls, cert):
             assert len(detected)==1 and 'direction=download' in detected[0],text
             seen = int(detected[0].split('bytes=')[1].split()[0])
             assert prefix <= seen <= 24*1024,text
-            assert 'event=direct-failed ' in text and 'status=200 bytes=18432' in text,text
-            assert 'event=tcp-1620-confirmed ' not in text and 'event=client-reset ' not in text,text
+            no_bypass = picked(text, 'tcp-1620-no-bypass', reason=13, body_bytes=prefix)
+            assert no_bypass['recipe'] == '0' and events(text, 'direct-failed'),text
+            assert not any(events(text, event) for event in
+                           ('confirmed', 'tcp-1620-confirmed', 'client-reset')),text
             status['mode']='idle'
             with client():
                 time.sleep(2.5)
@@ -136,7 +171,7 @@ def inside(binary):
         tmp=Path(directory)
         cert=tmp/'cert.pem';key=tmp/'key.pem'
         subprocess.run(['openssl','req','-x509','-newkey','rsa:2048','-nodes','-days','1',
-                        '-subj','/CN=dpi.test','-addext','subjectAltName=DNS:dpi.test,DNS:*.cdn.test,DNS:*.pa.test,DNS:*.pb.test,DNS:*.pc.test,DNS:*.pd.test',
+                        '-subj','/CN=dpi.test','-addext','subjectAltName=DNS:dpi.test,DNS:*.cdn.test,DNS:*.googlevideo.com,DNS:*.pa.test,DNS:*.pb.test,DNS:*.pc.test,DNS:*.pd.test',
                         '-keyout',str(key),'-out',str(cert)],check=True,capture_output=True)
         mode={"bytes":65536,"advertised":65536,"stall":0,"chunked":False,"padding":0,"status":200}
         tls=ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER);tls.load_cert_chain(cert,key)
@@ -152,10 +187,9 @@ def inside(binary):
                             chunk=connection.recv(1024)
                             if not chunk:return
                             request+=chunk
-                        root_error=mode.get('root_error',False) and request.startswith(b'GET / HTTP/')
-                        body=b'x'*(4 if root_error else mode['bytes'])
-                        status=403 if root_error else mode['status']
-                        advertised=4 if root_error else mode['advertised']
+                        body=b'x'*mode['bytes']
+                        status=mode['status']
+                        advertised=mode['advertised']
                         if mode['chunked']:
                             header=b'HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n'
                             body=f"{len(body):x}\r\n".encode()+body+b'\r\n0\r\n\r\n'
@@ -276,7 +310,7 @@ def inside(binary):
                 start(['--learn','--state',str(state)])
                 initial=subprocess.Popen(['curl','--noproxy','*','--resolve','dpi.test:8443:127.0.0.1',
                                           '--cacert',str(cert),'--max-time','8','--retry','2','--retry-all-errors','--retry-delay','0','-sS','https://dpi.test:8443/'],stdout=subprocess.PIPE,stderr=subprocess.PIPE)
-                wait('event=confirmed ',12)
+                picked(wait('event=confirmed ',12))
                 wait('event=client-reset ',3)
                 body,error=initial.communicate(timeout=9)
                 if initial.returncode or body!=b'x'*65536:raise RuntimeError('original client did not recover: '+error.decode())
@@ -284,8 +318,10 @@ def inside(binary):
                 if cached.returncode or cached.stdout!=b'x'*65536:raise RuntimeError('cached path failed')
                 stop_daemon()
                 expired=tmp/'expired-cache'
-                lines=state.read_text().splitlines()
-                expired.write_text('\n'.join(line if line.startswith(('DPI','F ')) else ' '.join(['E','0']+line.split(' ')[2:]) for line in lines)+'\n')
+                lines=[line if not line.startswith('E ') else ' '.join(['E','0']+line.split()[2:])
+                       for line in state.read_text().splitlines()]
+                expired_checkpoint='\n'.join(lines)+'\n'
+                expired.write_text(expired_checkpoint)
                 start(['--learn','--state',str(expired)])
                 before=time.monotonic();restored_trial=curl()
                 measurements['retained_tcp_first_flow_ms']=round((time.monotonic()-before)*1000,2)
@@ -296,7 +332,7 @@ def inside(binary):
                 stop_daemon()
                 # The SNI is readable in piece one: transform it before any hold,
                 # even if the kernel would not deliver piece two before a verdict.
-                expired.write_text('\n'.join(line if line.startswith(('DPI','F ')) else ' '.join(['E','0']+line.split(' ')[2:]) for line in lines)+'\n')
+                expired.write_text(expired_checkpoint)
                 start(['--learn','--state',str(expired)])
                 before=time.monotonic()
                 try:
@@ -313,21 +349,14 @@ def inside(binary):
                 # first, even when all ten base candidate slots are occupied.
                 start(['--learn','--seed-host','dpi.test','--seed-ip','127.0.0.1',
                        '--seed-port','8443','--mods','fake:md5+ts'])
-                seeded=wait('event=explicit-modifications ',2).split('event=explicit-modifications ',1)[1].splitlines()[0]
-                recipe=seeded.split('recipe=',1)[1].strip()
+                recipe=events(wait('event=explicit-modifications ',2),'explicit-modifications')[0]['recipe']
+                client_started_ms=time.monotonic_ns()//1_000_000
                 retry=subprocess.Popen(['curl','--noproxy','*','--resolve','dpi.test:8443:127.0.0.1',
                                         '--cacert',str(cert),'--max-time','3','-sS','https://dpi.test:8443/'],
                                        stdout=subprocess.PIPE,stderr=subprocess.PIPE)
                 try:
-                    trace=wait('event=probe-start ',4)
-                    first=trace.split('event=probe-start ',1)[1].splitlines()[0]
-                    if 'recipe='+recipe not in first:raise RuntimeError('cached interaction omitted from re-test: '+trace)
-                    if 'event=warm-escalated ' in trace.split('event=probe-start ',1)[0]:
-                        raise RuntimeError('warm search escalated before its first trial: '+trace)
-                    trace=wait('event=latency total_ms=',2)
-                    elapsed=int(trace.split('event=latency total_ms=',1)[1].splitlines()[0])
-                    if elapsed>700:raise RuntimeError('warm TCP decision exceeded budget: '+trace)
-                    measurements['warm_regression_decision_ms']=elapsed
+                    trace=wait('event=client-reset ',2)
+                    measurements['warm_regression_decision_ms']=warm_decision(trace,recipe,client_started_ms)
                 finally:
                     retry.communicate(timeout=4)
                     stop_daemon()
@@ -336,8 +365,7 @@ def inside(binary):
                 # control sockets have a capability the client does not.
                 start(['--learn','--seed-host','dpi.test','--seed-ip','127.0.0.1',
                        '--seed-port','8443','--mods','fake:ts,split'])
-                seeded=wait('event=explicit-modifications ',2).split('event=explicit-modifications ',1)[1].splitlines()[0]
-                unavailable=seeded.split('recipe=',1)[1].strip()
+                unavailable=events(wait('event=explicit-modifications ',2),'explicit-modifications')[0]['recipe']
                 timestamps=Path('/proc/sys/net/ipv4/tcp_timestamps')
                 context=ssl.create_default_context(cafile=str(cert));incoming=ssl.MemoryBIO();outgoing=ssl.MemoryBIO()
                 client=context.wrap_bio(incoming,outgoing,server_side=False,server_hostname='dpi.test')
@@ -348,11 +376,9 @@ def inside(binary):
                     with socket.socket() as transport:
                         transport.settimeout(2);transport.connect(('127.0.0.1',8443));timestamps.write_text('1\n')
                         transport.sendall(outgoing.read())
-                        trace=wait('event=confirmed ',3)
-                        if 'event=client-modification-inapplicable ' not in trace:raise RuntimeError('missing real-client capability rejection')
-                        for line in trace.splitlines():
-                            if line.startswith('event=probe-start ') and ('recipe='+unavailable) in line:
-                                raise RuntimeError('Linux probe offered unavailable timestamps: '+trace)
+                        trace=wait('event=confirmed ',3);picked(trace)
+                        assert any(row['recipe']==unavailable for row in events(trace,'client-modification-inapplicable')),trace
+                        assert all(row['recipe']!=unavailable for row in events(trace,'probe-start')),trace
                     timestamps.write_text('0\n');response=curl()
                     if response.returncode or response.stdout!=b'x'*65536:raise RuntimeError('replacement failed without timestamps')
                 finally:
@@ -391,13 +417,13 @@ def inside(binary):
                 assert request.returncode==0 and request.stdout==b'x'*65536,(request.stderr,log.read_text())
                 changed=log.read_text().split('event=path-changed epoch=2',1)[1]
                 assert 'event=direct-failed' in changed and 'event=client-reset' in changed,changed
-                # Другая подсеть /24 (127.0.1.0): в своей подсети сосед уже получает рецепт без поиска. A baseline still waiting for TLS must be cancelled before
+                # On a different /24, a baseline still waiting for TLS must be cancelled before
                 # any late result can teach a winner for the new path.
                 mode['handshake_delay']=2;offset=len(log.read_text())
                 cancelled_request=subprocess.Popen(['curl','--noproxy','*','--resolve','late.cdn.test:8443:127.0.1.1',
                                                     '--cacert',str(cert),'--max-time','2','-sS','https://late.cdn.test:8443/'],stdout=subprocess.PIPE,stderr=subprocess.PIPE)
                 until=time.monotonic()+2
-                while 'host=late.cdn.test' not in log.read_text()[offset:]:
+                while not any(row['host']=='late.cdn.test' for row in events(log.read_text()[offset:], 'tls-silent')):
                     assert time.monotonic()<until,log.read_text()
                     time.sleep(.01)
                 path_file.write_text('3 lo\n');proc.send_signal(signal.SIGHUP)
@@ -405,7 +431,8 @@ def inside(binary):
                 line=trace.split('event=path-changed epoch=3',1)[1].splitlines()[0]
                 assert int(line.split('cancelled_probes=',1)[1])>0,line
                 mode['handshake_delay']=0;cancelled_request.communicate(timeout=3)
-                assert 'event=confirmed' not in log.read_text().split('event=path-changed epoch=3',1)[1]
+                changed=log.read_text().split('event=path-changed epoch=3',1)[1]
+                assert not any(events(changed, event) for event in ('confirmed', 'switch-provisional')),changed
                 stop_daemon()
                 # Real kernel TCP reception must tolerate each invalid fake and reconstruct split payload.
                 subprocess.run(['nft','flush','chain','inet','dpi_test','emulate_dpi'],check=True,capture_output=True)
@@ -446,34 +473,36 @@ def inside(binary):
                 # Certificate identity mismatch stops the control stage; no candidate may win.
                 start(['--learn','--seed-host','other.test','--seed-ip','127.0.0.1','--seed-port','8443'])
                 wait('event=control-incompatible ',3)
-                if 'event=switch-provisional ' in log.read_text():raise RuntimeError('certificate mismatch learned as success')
                 stop_daemon()
+                text=logs[-1]
+                assert any(row['recipe']=='0' and row['reason']=='6' for row in events(text, 'probe-evidence')),text
+                assert not any(events(text, event) for event in ('probe-start', 'confirmed', 'switch-provisional')),text
                 # A complete small reply confirms reachability after a silent direct control.
                 subprocess.run(['nft','add','rule','inet','dpi_test','emulate_dpi','ip','daddr','127.0.0.1','tcp','dport','8443','ip','length','>','300','@th,256,8','0x16','drop'],check=True,capture_output=True)
                 mode.update(bytes=4,advertised=4,stall=0)
                 seed=['--learn','--seed-host','dpi.test','--seed-ip','127.0.0.1','--seed-port','8443']
-                start(seed);text=wait('event=confirmed ',6)
-                assert 'reason=11 status=200 bytes=4' in text,text
+                start(seed);picked(wait('event=confirmed ',6),body_bytes=4)
                 stop_daemon()
                 # A partial large body must not win and cancel another candidate.
                 mode.update(bytes=20000,advertised=65536,stall=6)
-                start(seed);wait('event=learning-exhausted ',9)
-                if 'event=confirmed ' in log.read_text() or 'event=switch-provisional ' in log.read_text():raise RuntimeError('partial body falsely selected')
+                start(seed);text=wait('event=learning-exhausted ',9)
+                assert any((row['reason'],row['status'],row['bytes'])==('7','200','20000')
+                           for row in events(text, 'probe-evidence')),text
+                assert not any(events(text, event) for event in ('confirmed', 'switch-provisional')),text
                 stop_daemon()
                 mode.update(bytes=65536,advertised=65536,stall=0,chunked=True,padding=2300)
-                start(seed);wait('event=confirmed ',6);stop_daemon()
+                start(seed);picked(wait('event=confirmed ',6));stop_daemon()
                 mode['chunked']=False
                 mode['padding']=0
-                # HTTP 404 is a valid, complete application response, not an HTTP probe failure.
-                mode.update(bytes=4,advertised=4,status=404)
-                start(seed);text=wait('event=confirmed ',6)
-                assert 'reason=11 status=404 bytes=4' in text,text
-                stop_daemon();mode['status']=200
-                mode.update(bytes=65536,advertised=65536,stall=0)
-                subprocess.run(['nft','flush','chain','inet','dpi_test','emulate_dpi'],check=True,capture_output=True)
-                # Four confirmed names on this CDN build a separate
-                # candidate; real clients to a fresh hostname need no reset.
-                subprocess.run(['nft','add','rule','inet','dpi_test','emulate_dpi','ip','daddr','127.0.0.1','tcp','dport','8443','ip','length','>','300','@th,256,8','0x16','drop'],check=True,capture_output=True)
+                # Complete HTTP errors confirm reachability, not TLS-only evidence.
+                for status in (403,404):
+                    mode.update(bytes=4,advertised=4,status=status)
+                    start(seed);picked(wait('event=confirmed ',6),status=status,body_bytes=4)
+                    stop_daemon()
+                mode.update(bytes=65536,advertised=65536,stall=0,status=200)
+                # For *.googlevideo.com without --probe-resource the engine
+                # verifies TLS without sending GET. Four TLS-only names build
+                # a weak family prior; real clients to new names can GET /media.
                 # Make split deterministically faster than disorder: the peer
                 # loses out-of-order tails until the first TLS byte arrives.
                 # DROP is remote (INPUT), so generated batches still count as
@@ -485,25 +514,30 @@ add rule inet dpi_test tls_family_dpi ip daddr 127.0.0.1 tcp dport 8443 tcp spor
 add rule inet dpi_test tls_family_dpi ip daddr 127.0.0.1 tcp dport 8443 tcp flags & syn == 0 ip length > 60 drop
 """
                 subprocess.run(['nft','-f','-'],input=tls_rules,text=True,check=True,capture_output=True)
-                mode['root_error']=True;tls_state=tmp/'tls-family-cache'
+                tls_state=tmp/'tls-family-cache'
                 for i in range(4):
-                    start(['--learn','--state',str(tls_state),'--seed-host',f'r{i}.cdn.test','--seed-ip','127.0.0.1','--seed-port','8443'])
-                    wait('event=tls-family-evidence ',6)
-                    assert 'event=confirmed ' not in log.read_text(),log.read_text()
+                    start(['--learn','--state',str(tls_state),'--seed-host',f'r{i}.googlevideo.com','--seed-ip','127.0.0.1','--seed-port','8443'])
+                    text=wait('event=provisional-only ',6)
+                    picked(text, 'tls-family-evidence', reason=1, status=0, body_bytes=0)
+                    assert not events(text, 'confirmed'),text
                     stop_daemon()
                 for i in (4,5):
                     start(['--learn','--state',str(tls_state)])
-                    before=time.monotonic();response=curl(host=f'r{i}.cdn.test',path='/media')
+                    before=time.monotonic();response=curl(host=f'r{i}.googlevideo.com',path='/media')
                     measurements[f'tls_family_first_flow_{i}_ms']=round((time.monotonic()-before)*1000,2)
                     assert response.returncode==0 and response.stdout==b'x'*65536,response.stderr.decode()+log.read_text()
-                    text=log.read_text();assert 'event=tcp-family-first-trial ' in text,text
+                    text=wait('event=provisional-only ',6)
+                    picked(text, 'tls-family-evidence', reason=1, status=0, body_bytes=0)
                     # Обход выдан без контрольной пробы и RST; проверка идёт потом, фоном.
-                    before_progress=text.split('event=tcp-retained-prior-progress ')[0]
-                    assert 'probe-start' not in before_progress and 'client-reset' not in text and 'event=confirmed ' not in text,text
-                    wait('event=family-background-verify ',2);wait('event=tls-family-evidence ',6)
+                    assert 'event=tcp-retained-prior-progress ' in text,text
+                    before_progress,after_progress=text.split('event=tcp-retained-prior-progress ',1)
+                    assert events(before_progress,'tcp-family-first-trial'),text
+                    assert not events(before_progress,'probe-start') and 'event=family-background-verify ' in after_progress,text
+                    assert not events(text,'client-reset') and not events(text,'confirmed'),text
                     stop_daemon()
-                    assert all(line.split()[2]=='0' for line in tls_state.read_text().splitlines() if line.startswith('E '))
-                mode['root_error']=False
+                    entries=[line.split() for line in tls_state.read_text().splitlines() if line.startswith('E ')]
+                    assert entries and all(row[2]=='0' for row in entries),entries
+                    assert any(row[9]==f'r{i}.googlevideo.com' and row[10]!='0' for row in entries),entries
                 subprocess.run(['nft','flush','chain','inet','dpi_test','tls_family_dpi'],check=True,capture_output=True)
                 subprocess.run(['nft','flush','chain','inet','dpi_test','emulate_dpi'],check=True,capture_output=True)
                 # A different DPI model ignores MD5/segmentation and opens a
@@ -523,7 +557,7 @@ add rule inet dpi_test adaptive_dpi ip daddr 127.0.0.1 tcp dport 8443 tcp flags 
                 text=wait('event=confirmed ',12)
                 measurements['adaptive_rejection_axis_cold_ms']=round((time.monotonic()-before)*1000,2)
                 assert 'event=interaction-candidate-added ' in text,text
-                assert any('event=confirmed ' in line and line.endswith(('recipe=13','recipe=14')) for line in text.splitlines()),text
+                assert picked(text)['recipe'] in ('13','14'),text
                 cached=curl();assert cached.returncode==0 and cached.stdout==b'x'*65536,cached.stderr
                 stop_daemon()
                 # Learned parameters, rather than the generator's pool ID,
@@ -538,16 +572,16 @@ add rule inet dpi_test adaptive_dpi ip daddr 127.0.0.1 tcp dport 8443 tcp flags 
                 # подсети. Без предсказания каждое имя ищется с нуля; с ним четвёртое
                 # начинает с рецепта, который работал на трёх предыдущих.
                 for predict in (False,True):
-                    pred_state=tmp/('predict-'+('on' if predict else 'off'));times=[];probe_counts=[];first_recipes=[]
+                    pred_state=tmp/('predict-'+('on' if predict else 'off'));times=[];probe_counts=[];winners=[]
                     for name in ('www.pa.test','www.pb.test','www.pc.test','www.pd.test'):
                         before=time.monotonic()
                         start(['--learn','--seed-host',name,'--seed-ip','127.0.0.1','--seed-port','8443','--state',str(pred_state)],None if predict else {'STEER_DPI_NO_PREDICT':'1'})
                         text=wait('event=confirmed ',16)
                         times.append(round((time.monotonic()-before)*1000));probe_counts.append(text.count('event=probe-start '))
-                        winner=[line for line in text.splitlines() if line.startswith('event=confirmed ')][0].split('recipe=')[1]
-                        first_recipes.append(int(winner));stop_daemon()
+                        winners.append(int(picked(text)['recipe']));stop_daemon()
                     tag='prediction_on' if predict else 'prediction_off'
                     measurements[tag+'_cold_ms']=times;measurements[tag+'_probes']=probe_counts
+                    measurements[tag+'_winners']=winners
                     if predict:
                         stats=[line for line in logs[-1].splitlines() if line.startswith('event=learning-stats')]
                         assert stats and 'prediction_abstained=' in stats[0],logs[-1]
@@ -565,7 +599,7 @@ add rule inet dpi_test adaptive_dpi ip daddr 127.0.0.1 tcp dport 8443 tcp flags 
                 print(json.dumps({'namespace_test':'passed','automatic_detection':True,'original_flow_recovered':True,
                                   'cached_body_bytes':len(cached.stdout),'bypass_body_bytes':len(bypass.stdout),
                                   'state_restored':True,'exact_host_scope':True,'path_epoch_invalidated':True,'live_path_reload_invalidates_cache':True,
-                                  'certificate_failure_rejected':True,'ipv6_native':True,'short_body_not_confirmed':True,
+                                  'certificate_failure_rejected':True,'ipv6_native':True,'complete_short_body_confirmed':True,
                                   'partial_body_rejected':True,'chunked_body_confirmed':True,'client_reset_on_winner':True,
                                   'fragmented_retained_prefix':True,'fragmented_hello_deferred':bool(fragmented_held_cases),
                                   'fragmented_hello_held_cases':fragmented_held_cases,'fragmented_hello_safe_fallback':True,

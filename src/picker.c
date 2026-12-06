@@ -310,10 +310,15 @@ const struct dpi_recipe *dpi_pick_exact_prior(const struct dpi_picker *p,const s
     const struct dpi_cache_entry *c=find(p,t);if(!c)return NULL;
     return c->winner.id&&(c->expires_ms>now||c->learned_until_ms>now)?&c->winner:NULL;
 }
-const struct dpi_recipe *dpi_pick_trial(struct dpi_picker *p,const struct dpi_target *t,uint64_t now) {
-    struct dpi_cache_entry *c=find(p,t);if(!c||t->proto!=6)return NULL;
+const struct dpi_recipe *dpi_pick_trial_candidate(const struct dpi_picker *p,const struct dpi_target *t,uint64_t now) {
+    const struct dpi_cache_entry *c=find(p,t);if(!c||t->proto!=6)return NULL;
     if(!c->winner.id||c->expires_ms>now||c->learned_until_ms<=now||
        now<c->cooldown_ms||(c->trial_started_ms&&now<after(c->trial_started_ms,DPI_RECHECK_MS)))return NULL;
+    return &c->winner;
+}
+const struct dpi_recipe *dpi_pick_trial(struct dpi_picker *p,const struct dpi_target *t,uint64_t now) {
+    if(!dpi_pick_trial_candidate(p,t,now))return NULL;
+    struct dpi_cache_entry *c=find(p,t);
     c->trial_started_ms=now?now:1;return &c->winner;
 }
 int dpi_pick_result(struct dpi_picker *p, uint32_t id, const struct dpi_probe_result *r, uint64_t now) {

@@ -61,8 +61,18 @@ struct held_packet { struct dpi_nfq_packet q; uint8_t bytes[DPI_BACKEND_PACKET];
 struct udp_trial_hint { bool used;struct dpi_target target;uint64_t expires,last;unsigned next; };
 struct held_hello {
     uint64_t id,started;unsigned count;bool quic;
+    uint32_t first_seq;unsigned first_record,continuations;
+    uint64_t received,overruns;
     uint16_t session;uint32_t generation;struct dpi_target target;
     struct held_packet packets[3];
+};
+enum tcp_hello_phase { TCP_HELLO_HELD, TCP_HELLO_TIMEOUT, TCP_HELLO_PREFIX, TCP_HELLO_RELEASED };
+struct tcp_hello_trace {
+    bool used;
+    enum tcp_hello_phase phase;
+    uint64_t id,started;
+    uint32_t seq;
+    size_t prefix,record;
 };
 /* User TCP flows whose ClientHello carried a cached winner. A server reply
  * on such a flow is the evidence the probe stands in for. */
@@ -78,6 +88,7 @@ struct applied { uint64_t id,at;uint32_t recipe;bool used,tentative,family;struc
 #define LIVE_UDP_HINTS 64u
 struct live {
     struct held_hello held[LIVE_HELD];
+    struct tcp_hello_trace tcp_trace[DPI_HELLO_SLOTS];
     struct applied applied[LIVE_APPLIED];
     uint64_t applied_ids[LIVE_APPLIED]; /* плотные идентификаторы: поиск ответа без обхода крупных записей */
     struct stalled stalled[LIVE_STALLED];
@@ -169,6 +180,12 @@ static unsigned tcp_trials(struct live *l,uint64_t now) {
     }
     return count;
 }
+static bool tcp_trial_room(struct live *l,uint64_t now) {
+    unsigned trials=tcp_trials(l,now);
+    for(unsigned i=0;i<DPI_MAX_LEGS;++i)trials+=l->probes.legs[i].stage!=DPI_PROBE_UNUSED;
+    for(unsigned i=0;i<LIVE_UDP_SAVED;++i)trials+=l->udp_saved[i].used&&l->udp_saved[i].trial;
+    return trials<DPI_MAX_LEGS;
+}
 static void note_applied(struct live *l,uint64_t id,const struct pkt *p,const char *host,const struct dpi_recipe *r,uint64_t now) {
     if(p->proto!=6||!host||!host[0]||!r->id)return;
     struct applied *a=&l->applied[0];
@@ -201,27 +218,84 @@ static void applied_reply(struct live *l,uint64_t id,uint64_t now) {
             }}
         return;}
 }
+static size_t tcp_record_length(const struct pkt *p) {
+    return p->kind==PL_TLS_CH?5u+((unsigned)p->pl[3]<<8|p->pl[4]):0;
+}
+static struct tcp_hello_trace *tcp_trace_find(struct live *l,uint64_t id,bool insert) {
+    struct tcp_hello_trace *old=&l->tcp_trace[0];
+    for(unsigned i=0;i<DPI_HELLO_SLOTS;++i){
+        struct tcp_hello_trace *v=&l->tcp_trace[i];
+        if(v->used&&v->id==id)return v;
+        if(!v->used||(old->used&&v->started<old->started))old=v;
+    }
+    return insert?old:NULL;
+}
+static void tcp_trace_first(struct live *l,uint64_t id,const struct pkt *p,uint64_t now,enum tcp_hello_phase phase) {
+    if(!l->trace_budget)return;
+    *tcp_trace_find(l,id,true)=(struct tcp_hello_trace){.used=true,.phase=phase,.id=id,.started=now,
+        .seq=p->seq,.prefix=p->pl_len,.record=tcp_record_length(p)};
+}
+static void tcp_trace_next(struct live *l,const struct dpi_nfq_packet *q,const struct pkt *p,uint64_t now) {
+    if(!l->trace_budget||q->reply||p->proto!=6)return;
+    struct tcp_hello_trace *v=tcp_trace_find(l,q->flow_id,false);
+    if(!v)return;
+    if(now-v->started>2000||(p->tcp_flags&(PKT_F_SYN|PKT_F_FIN|PKT_F_RST))){v->used=false;return;}
+    uint32_t off=p->seq-v->seq;
+    if(!p->pl_len||!off||off>=v->record)return;
+    const char *phases[]={"held","after-timeout","prefix","after-release"};
+    --l->trace_budget;
+    printf("event=client-hello-continuation flow=%" PRIu64 " phase=%s packet_id=%u sport=%u seq_offset=%u expected_offset=%zu payload=%zu"
+           " since_first_ms=%" PRIu64 " ct_original_packets=%" PRIu64 "\n",
+        q->flow_id,phases[v->phase],q->id,p->sport,off,v->prefix,p->pl_len,now-v->started,q->ct.original_packets);
+    fflush(stdout);
+}
 static void held_release(struct live *l,struct held_hello *h,unsigned verdict) {
     for(unsigned i=0;i<h->count;++i)if(dpi_nfq_verdict(&l->queue,h->packets[i].q.id,verdict))stop=1;
+    if(!h->quic&&l->trace_budget){
+        struct tcp_hello_trace *v=tcp_trace_find(l,h->id,false);
+        if(v&&v->phase==TCP_HELLO_HELD)v->phase=TCP_HELLO_RELEASED;
+    }
     h->count=0;
 }
 static void held_tcp_expire(struct live *l,uint64_t now) {
     for(unsigned i=0;i<LIVE_HELD;++i){struct held_hello *h=&l->held[i];
         if(!h->count||h->quic||now-h->started<20)continue;
-        if(l->trace_budget){--l->trace_budget;printf("event=client-held-timeout flow=%" PRIu64 " packets=%u wait_ms=%" PRIu64 "\n",h->id,h->count,now-h->started);fflush(stdout);}
+        if(l->trace_budget){
+            struct tcp_hello_trace *v=tcp_trace_find(l,h->id,false);
+            if(v)v->phase=TCP_HELLO_TIMEOUT;
+            --l->trace_budget;
+            printf("event=client-held-timeout flow=%" PRIu64 " packets=%u wait_ms=%" PRIu64
+                   " reason=%s continuations=%u queue_received_delta=%" PRIu64 " queue_overruns_delta=%" PRIu64 "\n",
+                h->id,h->count,now-h->started,h->continuations?"incomplete-or-uncovered":"no-continuation",
+                h->continuations,l->queue.received-h->received,l->queue.overruns-h->overruns);
+            fflush(stdout);
+        }
         held_release(l,h,NF_ACCEPT);
     }
 }
-static struct held_hello *hold_tcp(struct live *l,const struct dpi_nfq_packet *q,const struct pkt *p,uint64_t now) {
-    struct held_hello *h=NULL,*free_slot=NULL;
-    if(!p->pl_len&&!(p->tcp_flags&(PKT_F_SYN|PKT_F_FIN|PKT_F_RST)))return NULL;
-    for(unsigned i=0;i<LIVE_HELD;++i){if(l->held[i].count&&!l->held[i].quic&&l->held[i].id==q->flow_id)h=&l->held[i];else if(!l->held[i].count)free_slot=&l->held[i];}
-    if(p->tcp_flags&(PKT_F_SYN|PKT_F_FIN|PKT_F_RST)){if(h)held_release(l,h,NF_ACCEPT);return NULL;}
-    if(!h){
-        if(p->kind!=PL_TLS_CH||5u+((unsigned)p->pl[3]<<8|p->pl[4])<=p->pl_len||!free_slot)return NULL;
-        h=free_slot;h->quic=false;h->id=q->flow_id;h->started=now;
+static struct held_hello *find_held_tcp(struct live *l,uint64_t id,struct held_hello **free_slot) {
+    *free_slot=NULL;
+    for(unsigned i=0;i<LIVE_HELD;++i){struct held_hello *h=&l->held[i];
+        if(!h->count)*free_slot=h;
+        else if(!h->quic&&h->id==id)return h;
     }
-    if(h->count==3||q->length>DPI_BACKEND_PACKET){held_release(l,h,NF_ACCEPT);return NULL;}
+    return NULL;
+}
+static struct held_hello *hold_tcp(struct live *l,const struct dpi_nfq_packet *q,const struct pkt *p,
+                                 const struct dpi_hello_name *name,struct held_hello *h,struct held_hello *free_slot,uint64_t now) {
+    if(!p->pl_len&&!(p->tcp_flags&(PKT_F_SYN|PKT_F_FIN|PKT_F_RST)))return NULL;
+    if(p->tcp_flags&(PKT_F_SYN|PKT_F_FIN|PKT_F_RST)){if(h)held_release(l,h,NF_ACCEPT);return NULL;}
+    if(q->length>DPI_BACKEND_PACKET||(h&&h->count==3)){if(h)held_release(l,h,NF_ACCEPT);return NULL;}
+    if(!h){
+        size_t record=tcp_record_length(p);
+        if(name->continuation||record<=p->pl_len||!free_slot)return NULL;
+        h=free_slot;h->quic=false;h->id=q->flow_id;h->started=now;
+        h->first_seq=p->seq;h->first_record=(unsigned)record;h->continuations=0;
+        h->received=l->queue.received;h->overruns=l->queue.overruns;
+        tcp_trace_first(l,q->flow_id,p,now,TCP_HELLO_HELD);
+    }
+    uint32_t off=p->seq-h->first_seq;
+    if(off&&off<h->first_record)++h->continuations;
     struct held_packet *saved=&h->packets[h->count++];saved->q=*q;memcpy(saved->bytes,q->payload,q->length);saved->q.payload=saved->bytes;
     return h;
 }
@@ -269,6 +343,51 @@ static int held_tcp_emit(struct live *l,struct held_hello *h,const struct pkt *p
         }
     }
     held_release(l,h,verdict);return DPI_NFQ_DEFER;
+}
+/* -1 leaves the existing bounded hold/fail-open path in charge. A prefix
+ * batch may contain only the current segment's real bytes, at their own SEQs.
+ * In particular, never build it from the reassembler or truncate a fake. */
+static int tcp_prefix_emit(struct live *l,const struct dpi_nfq_packet *q,const struct pkt *p,
+                           const struct dpi_recipe *recipe,const struct pkt *probe_packet,uint64_t now) {
+    struct dpi_target t={.family=p->family,.proto=6,.port=p->dport,.path_epoch=l->monitor.path_epoch};
+    if(!pkt_sni(p,t.host,sizeof(t.host)))return -1;
+    memcpy(t.address,p->dst,16);
+    bool trial=false,family=false;
+    if(!probe_packet){
+        const struct dpi_cache_entry *cached=dpi_pick_cached(&l->picker,&t,now);
+        if(cached)recipe=&cached->winner;
+        else if(l->learn&&tcp_trial_room(l,now)){
+            recipe=dpi_pick_trial_candidate(&l->picker,&t,now);
+            if(!recipe){recipe=dpi_pick_family_candidate(&l->picker,&t,now);family=recipe!=NULL;}
+            trial=recipe!=NULL;
+        }
+    }
+    if(!recipe||recipe->count!=1)return -1;
+    const struct dpi_modification *m=&recipe->mods[0];
+    if((m->kind!=DPI_MOD_SPLIT&&m->kind!=DPI_MOD_DISORDER)||m->overlap||
+       (m->position!=DPI_POS_MIDSLD&&m->position!=DPI_POS_SNIEXT))return -1;
+    /* Use the same cut markers as for a complete record. Build first: a
+     * rejected prefix must not consume the one-shot retained/family trial. */
+    int built=dpi_backend_build(q->payload,q->length,recipe,&l->batch);
+    if(built<=0||!l->batch.drop_original)return -1;
+    if(trial){
+        recipe=family?dpi_pick_family_trial(&l->picker,&t,now):dpi_pick_trial(&l->picker,&t,now);
+        if(!recipe)return -1;
+        if(family)l->family_flow=q->flow_id;
+        target_log(family?"tcp-family-first-trial":"tcp-retained-prior-trial",&t,now,recipe->id);
+    }
+    if(raw_send(l,&l->batch,q->mark)){++l->send_errors;return NF_ACCEPT;}
+    if(probe_packet)dpi_probe_applied(&l->probes,probe_packet);
+    else note_applied(l,q->flow_id,p,t.host,recipe,now);
+    ++l->modified;l->generated+=l->batch.count;
+    tcp_trace_first(l,q->flow_id,p,now,TCP_HELLO_PREFIX);
+    if(l->trace_budget){
+        --l->trace_budget;
+        printf("event=client-prefix-mod host=%s recipe=%u flow=%" PRIu64 " packet_id=%u sport=%u payload=%zu record=%zu wait_ms=0\n",
+            t.host,recipe->id,q->flow_id,q->id,p->sport,p->pl_len,tcp_record_length(p));
+        fflush(stdout);
+    }
+    return NF_DROP;
 }
 static void emit_initials(struct live *l,struct initial_saved *s,const struct dpi_recipe *recipe,uint16_t port,uint64_t now) {
     struct dpi_quic_session *session=&l->quic.sessions[s->session];
@@ -990,6 +1109,7 @@ static int queued(void *ctx,const struct dpi_nfq_packet *q) {
     struct live *l=ctx;uint64_t now=now_ms();struct pkt packet;
     if(!q->payload||!q->tracked||q->skb_info&NFQA_SKB_GSO||
        (q->captured_length&&q->captured_length!=q->length)||pkt_parse(q->payload,q->length,&packet))return NF_ACCEPT;
+    tcp_trace_next(l,q,&packet,now);
     struct pkt probe_packet=packet;
     if(q->ct.complete&&q->ct.original.family==packet.family){
         memcpy(probe_packet.src,q->ct.original.source,16);memcpy(probe_packet.dst,q->ct.original.destination,16);
@@ -1083,7 +1203,14 @@ static int queued(void *ctx,const struct dpi_nfq_packet *q) {
     if(packet.proto==17&&!quic.opened)return NF_ACCEPT;
     struct held_hello *tcp_held=NULL;
     if(packet.proto==6){
-        if(!probe||(recipe&&recipe->count))tcp_held=hold_tcp(l,q,&packet,now);
+        if(!probe||(recipe&&recipe->count)){
+            struct held_hello *free_slot,*existing=find_held_tcp(l,id,&free_slot);
+            if(!existing&&!name.continuation&&tcp_record_length(&packet)>packet.pl_len){
+                int verdict=tcp_prefix_emit(l,q,&packet,recipe,probe?&probe_packet:NULL,now);
+                if(verdict>=0)return verdict;
+            }
+            tcp_held=hold_tcp(l,q,&packet,&name,existing,free_slot,now);
+        }
         if(tcp_held){
             if(!name.record||!held_tcp_covers(tcp_held,&name))return DPI_NFQ_DEFER;
         }else if(!name.record||packet.kind!=PL_TLS_CH||packet.seq!=name.sequence||
@@ -1097,12 +1224,8 @@ static int queued(void *ctx,const struct dpi_nfq_packet *q) {
         /* SNI can precede the end of a fragmented ClientHello. Reserving the
          * one-shot trial before assembly lost its recipe on the last piece. */
         else if(l->learn&&packet.proto==6){
-            unsigned trials=0;
-            for(unsigned i=0;i<DPI_MAX_LEGS;++i)trials+=l->probes.legs[i].stage!=DPI_PROBE_UNUSED;
-            for(unsigned i=0;i<LIVE_UDP_SAVED;++i)trials+=l->udp_saved[i].used&&l->udp_saved[i].trial;
-            trials+=tcp_trials(l,now);
             bool family_trial=false;
-            if(trials<DPI_MAX_LEGS){
+            if(tcp_trial_room(l,now)){
                 recipe=dpi_pick_trial(&l->picker,&t,now);
                 if(!recipe){const struct dpi_recipe *candidate=dpi_pick_family_candidate(&l->picker,&t,now);
                     if(candidate&&dpi_recipe_target_allowed(candidate,&t)&&dpi_backend_client_supported(candidate,&packet)){

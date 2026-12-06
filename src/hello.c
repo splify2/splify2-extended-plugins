@@ -13,9 +13,10 @@ bool dpi_hello_feed(struct dpi_hellos *hs,uint64_t id,const struct pkt *p,uint64
     if(!p->pl_len)return false;
     if(!s){if(p->kind!=PL_TLS_CH)return false;s=old;memset(s,0,sizeof(*s));s->used=true;s->id=id;s->seq=p->seq;}
     size_t off=(uint32_t)(p->seq-s->seq);
-    /* Once the hello is complete, later TLS/application records are not
-     * continuations. Never feed their packets back into a hello modification. */
+    /* A segment starting inside this record is not a new ClientHello,
+     * even if its payload happens to start with a TLS-looking header. */
     if(s->length>=5){size_t record=5u+((size_t)s->bytes[3]<<8|s->bytes[4]);
+        name->continuation=off>0&&off<record;
         if(record<=s->length&&off>=record)return false;}
     if(off>s->length)return false;
     if(p->pl_len>DPI_HELLO_BYTES-off){s->used=false;return false;}

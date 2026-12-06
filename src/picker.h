@@ -177,6 +177,7 @@ void dpi_pick_discovery_failed(struct dpi_picker *,const struct dpi_target *,con
 const struct dpi_recipe *dpi_pick_exact_prior(const struct dpi_picker *,const struct dpi_target *,uint64_t now_ms);
 /* One expired exact TCP candidate trial per 10 s. Caller bounds concurrent
  * trials and proves actual application / correlated server progress. */
+const struct dpi_recipe *dpi_pick_trial_candidate(const struct dpi_picker *,const struct dpi_target *,uint64_t now_ms);
 const struct dpi_recipe *dpi_pick_trial(struct dpi_picker *,const struct dpi_target *,uint64_t now_ms);
 /* Lower-confidence, correlated progress on the original UDP flow. No body/
  * certificate claim, no family aggregation, short-lived exact decision. */

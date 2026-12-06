@@ -16,6 +16,7 @@ struct dpi_hellos { struct dpi_hello_slot slots[DPI_HELLO_SLOTS]; };
 struct dpi_hello_name {
     char host[254]; size_t cut, extension_cut;
     const uint8_t *record; size_t record_length; uint32_t sequence;
+    bool continuation;
 };
 /* Contiguous prefix only. Gaps wait for retransmission; conflicting overlaps
  * invalidate the prefix. Cuts are relative to THIS segment, zero if absent. */

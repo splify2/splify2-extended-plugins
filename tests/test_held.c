@@ -108,7 +108,7 @@ static void submit(struct live *l,unsigned i) {
     if(verdict!=DPI_NFQ_DEFER)assert(!test_verdict(&l->queue,input[i].id,(unsigned)verdict));
 }
 static void fragmented(struct live *l,const struct dpi_target *t,const struct dpi_recipe *r,
-                       size_t boundary,bool tail,bool expired) {
+                       size_t boundary,bool tail,bool delayed,bool prefix) {
     uint8_t stream[sizeof(output)],frames[2][DPI_BACKEND_PACKET];
     client_hello(stream,t->host);
     memcpy(stream+HELLO_BYTES,"\x14\x03\x03\x00\x01\x01",TAIL_BYTES);
@@ -123,31 +123,41 @@ static void fragmented(struct live *l,const struct dpi_target *t,const struct dp
     dpi_picker_reset(&l->picker);
     dpi_pick_restore(&l->picker,&(struct dpi_cache_entry){.used=true,.target=*t,.winner=*r,
         .expires_ms=clock_ms-1,.learned_until_ms=clock_ms+10000});
-    uint64_t modified=l->modified;
+    uint64_t modified=l->modified,first_ms=clock_ms;
     submit(l,0);
-    assert(!verdicts&&!sends&&!dpi_pick_slot(&l->picker,t)->trial_started_ms);
-    clock_ms+=expired?21:3;
-    if(expired){
+    if(prefix){
+        /* There may be no second arrival until the first verdict (OUTPUT).
+         * The raw batch and DROP must already be complete, not only prepared. */
+        assert(verdicts==1&&sends==1&&copies==boundary);
+        assert(!memcmp(output,stream,boundary));
+        assert(dpi_pick_slot(&l->picker,t)->trial_started_ms==first_ms);
+        struct held_hello *free_slot;
+        assert(!find_held_tcp(l,input[0].flow_id,&free_slot));
+    }else assert(!verdicts&&!sends&&!dpi_pick_slot(&l->picker,t)->trial_started_ms);
+    clock_ms+=delayed?21:3;
+    if(delayed){
         held_tcp_expire(l,clock_ms);
-        assert(verdicts==1&&!sends);
+        assert(verdicts==1&&sends==(unsigned)prefix);
     }
     submit(l,1);
     assert(verdicts==3);
     assert(copies==length&&!memcmp(output,stream,length));
     for(size_t i=0;i<length;++i)assert(seen[i]==1);
-    if(expired){
+    if(delayed&&!prefix){
         assert(!sends&&l->modified==modified&&!dpi_pick_slot(&l->picker,t)->trial_started_ms);
     }else{
-        assert(l->modified==modified+1&&dpi_pick_slot(&l->picker,t)->trial_started_ms==clock_ms);
+        assert(sends==1&&l->modified==modified+1&&dpi_pick_slot(&l->picker,t)->trial_started_ms==(prefix?first_ms:clock_ms));
         applied_reply(l,input[0].flow_id,clock_ms+1);
         assert(dpi_pick_cached(&l->picker,t,clock_ms+1));
     }
 }
 static void check_recipe(struct live *l,const struct dpi_target *t,const struct dpi_recipe *r) {
-    netns_filter=r->id==2;
-    fragmented(l,t,r,300,false,false);
-    fragmented(l,t,r,1360,true,false);
-    fragmented(l,t,r,59,true,false);
+    bool prefix=r->id==1||r->id==2;
+    netns_filter=prefix;
+    fragmented(l,t,r,300,false,false,prefix);
+    fragmented(l,t,r,1360,true,false,prefix);
+    netns_filter=false;
+    fragmented(l,t,r,59,true,false,false);
 }
 int main(void) {
     static struct live l={.learn=true};
@@ -181,8 +191,13 @@ int main(void) {
     }
     netns_filter=false;
     n=dpi_compose(6,NULL,pool);assert(n>=4&&pool[3].id==4);
-    fragmented(&l,&video,pool+3,300,false,true);
-    fragmented(&l,&video,pool+1,6,false,false); /* only first handshake byte in piece one */
+    l.trace_budget=4;
+    fragmented(&l,&video,pool+3,300,false,true,false);
+    netns_filter=true;
+    fragmented(&l,&video,pool+1,300,true,true,true);
+    netns_filter=false;
+    fragmented(&l,&video,pool+1,59,true,true,false); /* no complete SNI: don't spend the trial */
+    fragmented(&l,&video,pool+1,6,false,false,false); /* only first handshake byte in piece one */
     dpi_monitor_free(&l.monitor);dpi_picker_free(&l.picker);
     puts("live held TLS stream reassembly passed");return 0;
 }

@@ -4,6 +4,7 @@ The outer process remains unprivileged; sudo is used only for unshare --net.
 No host firewall, interface, routing or sysctl is changed.
 """
 import argparse
+import fcntl
 import json
 import os
 from pathlib import Path
@@ -11,6 +12,7 @@ import signal
 import socket
 import socketserver
 import ssl
+import struct
 import subprocess
 import sys
 import tempfile
@@ -228,7 +230,27 @@ def inside(binary):
                     hello=outgoing.read();cut=hello.find(b'dpi.test')-2
                     if early_sni:cut=max(hello.find(b'dpi.test')+len(b'dpi.test')+8,300)
                     if cut<43 or cut>=len(hello):raise RuntimeError('unexpected ClientHello layout')
-                    transport.sendall(hello[:cut]);time.sleep(.003);transport.sendall(hello[cut:])
+                    def notsent():
+                        # Linux SIOCOUTQNSD: write_seq - snd_nxt, not the unacked byte count.
+                        try:return struct.unpack('=i',fcntl.ioctl(transport,0x894B,b'\0'*4))[0]
+                        except OSError:return None
+                    def autocorks():
+                        # Network-namespace-wide, so use only as corroborating evidence.
+                        try:
+                            rows=Path('/proc/net/netstat').read_text().splitlines()
+                            for head,values in zip(rows,rows[1:]):
+                                if head.startswith('TcpExt:') and values.startswith('TcpExt:'):
+                                    return int(values.split()[head.split().index('TCPAutoCorking')])
+                        except (OSError,ValueError,IndexError):pass
+                        return None
+                    cork_before=autocorks()
+                    transport.sendall(hello[:cut]);first_notsent=notsent()
+                    time.sleep(.003);transport.sendall(hello[cut:])
+                    writes={'sport':transport.getsockname()[1],'first_bytes':cut,'second_bytes':len(hello)-cut,
+                            'first_notsent':first_notsent,'second_notsent':notsent()}
+                    cork_after=autocorks()
+                    writes['tcp_autocork_delta']=None if None in (cork_before,cork_after) else cork_after-cork_before
+                    measurements.setdefault('fragmented_socket_writes',[]).append(writes)
                     def flush():
                         while outgoing.pending:transport.sendall(outgoing.read())
                     while True:
@@ -272,17 +294,18 @@ def inside(binary):
                 if 'event=probe-start ' in log.read_text():raise RuntimeError('retained handshake unnecessarily waited for control')
                 if measurements['retained_tcp_first_flow_ms']>700:raise RuntimeError('retained first flow exceeded warm budget')
                 stop_daemon()
-                # The SNI is already readable in piece one, but the trial must
-                # survive until the whole record can actually be transformed.
+                # The SNI is readable in piece one: transform it before any hold,
+                # even if the kernel would not deliver piece two before a verdict.
                 expired.write_text('\n'.join(line if line.startswith(('DPI','F ')) else ' '.join(['E','0']+line.split(' ')[2:]) for line in lines)+'\n')
                 start(['--learn','--state',str(expired)])
                 before=time.monotonic()
                 try:
                     fragmented_tls(early_sni=True)
                 except (OSError,RuntimeError) as error:
-                    raise RuntimeError('fragmented retained trial failed:\n'+log.read_text()) from error
+                    raise RuntimeError('fragmented retained trial failed:\n'+json.dumps(measurements.get('fragmented_socket_writes',[]))+'\n'+log.read_text()) from error
                 measurements['retained_fragmented_tcp_ms']=round((time.monotonic()-before)*1000,2)
-                wait('event=tcp-retained-prior-progress ',2);wait('event=client-held-mod ',2)
+                wait('event=tcp-retained-prior-progress ',2);wait('event=client-prefix-mod ',2)
+                assert 'phase=prefix ' in wait('event=client-hello-continuation ',2),log.read_text()
                 if 'event=probe-start ' in log.read_text():raise RuntimeError('fragmented retained trial waited for control')
                 stop_daemon()
                 # A cached explicit recipe has a hash ID outside the base
@@ -392,9 +415,20 @@ def inside(binary):
                 response=curl()
                 if response.returncode or response.stdout!=b'x'*65536:raise RuntimeError('invalid checkpoint killed live engine')
                 stop_daemon()
+                fragmented_held_cases=0
                 for modification in ('disorder','fake:md5,split','fake:md5,disorder','fake:ts,split','hostfake:md5','hostfake:md5:ozon'):
                     start(['--seed-host','dpi.test','--seed-ip','127.0.0.1','--seed-port','8443','--mods',modification])
-                    fragmented_tls();wait('event=client-held-mod ',2);stop_daemon()
+                    try:
+                        fragmented_tls()
+                        text=wait('event=client-hello-continuation ',2)
+                        # Late SNI: either all original bytes were held and replaced
+                        # or the original stream was released intact (DPI rule off).
+                        assert 'event=client-held-mod ' in text or (
+                            'event=client-held-timeout ' in text and 'phase=after-timeout ' in text),text
+                        fragmented_held_cases+=int('event=client-held-mod ' in text)
+                    except (OSError,RuntimeError,AssertionError) as error:
+                        raise RuntimeError(f'fragmented {modification} failed:\n'+json.dumps(measurements.get('fragmented_socket_writes',[]))+'\n'+log.read_text()) from error
+                    stop_daemon()
                 mods=['split','disorder','fake:md5','fake:badseq','fake:badsum','fake:ts','fake:md5,split','fake:md5,disorder','fake:ts,split','split:ovl1','split:stun681','disorder:ovl1','hostfake:md5','hostfake:md5:ozon','fake:md5,hostfake:md5:ozon','fake:ts,hostfake:md5:ozon','fake:md5+ts,disorder','fake:badseq+badsum,split']
                 for modification in mods:
                     start(['--seed-host','dpi.test','--seed-ip','127.0.0.1','--seed-port','8443','--mods',modification])
@@ -533,7 +567,9 @@ add rule inet dpi_test adaptive_dpi ip daddr 127.0.0.1 tcp dport 8443 tcp flags 
                                   'state_restored':True,'exact_host_scope':True,'path_epoch_invalidated':True,'live_path_reload_invalidates_cache':True,
                                   'certificate_failure_rejected':True,'ipv6_native':True,'short_body_not_confirmed':True,
                                   'partial_body_rejected':True,'chunked_body_confirmed':True,'client_reset_on_winner':True,
-                                  'fragmented_hello_deferred':True,'cached_explicit_recipe_retested':True,'corrupt_checkpoint_relearns':True,'real_client_timestamp_capability_filtered':True,'adaptive_rejection_axis':True,'tls_family_first_flow_after_restart':True,'tls_only_not_body_proof':True,'native_modifications':mods,
+                                  'fragmented_retained_prefix':True,'fragmented_hello_deferred':bool(fragmented_held_cases),
+                                  'fragmented_hello_held_cases':fragmented_held_cases,'fragmented_hello_safe_fallback':True,
+                                  'cached_explicit_recipe_retested':True,'corrupt_checkpoint_relearns':True,'real_client_timestamp_capability_filtered':True,'adaptive_rejection_axis':True,'tls_family_first_flow_after_restart':True,'tls_only_not_body_proof':True,'native_modifications':mods,
                                   'tcp_1620':volume_result,'measurements':measurements,'logs':logs},indent=2))
             finally:
                 stop_daemon();server.shutdown();server6.shutdown()

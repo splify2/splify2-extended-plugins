@@ -139,7 +139,7 @@ static void cold_quic(void){
     struct dpi_nfq_packet q={.id=1,.tracked=true,.payload=bytes,.length=sizeof(bytes)};
     l.bg.lanes[0].result=(struct bg_result){.profile=1,.ok=1,.total=1,.at=1};
     assert(queued(&l,&q)==NF_ACCEPT&&!l.modified); /* only TCP was measured */
-    l.bg.lanes[2].result=(struct bg_result){.profile=1,.ok=1,.total=1,.at=1};
+    l.bg.lanes[2].result=(struct bg_result){.profile=5,.ok=1,.total=1,.at=1}; /* quic-split */
     assert(queued(&l,&q)==DPI_NFQ_DEFER&&l.modified==1&&l.queue.out_length>sizeof(bytes));
     assert(!l.job&&!l.probes_started&&l.generated==1);
     bg_reset(&l.bg,0);assert(queued(&l,&q)==NF_ACCEPT&&l.modified==1);

@@ -16,18 +16,45 @@
 #include <time.h>
 #include <unistd.h>
 
-/* Stable tie order per lane. All active shapes conserve the original bytes. */
+/* Stable tie order per lane: later profiles lose ties, so the cheaper shape wins.
+ * Profiles reuse the engine's own recipes (same IDs as dpi_compose and the Yv/zapret2
+ * extensions), so a background winner is exactly what live learning would apply.
+ * Order follows Zapret Manager's strategy test: fake+split and hostfake variants
+ * (ZM v2/v7/v10, v3/v6/v9) first, then seqovl (v1/v4), then single shapes. */
+#define M(...) {__VA_ARGS__}
+#define R(nm,i,n,...) {nm,{.id=(i),.count=(n),.mods={__VA_ARGS__}}}
 struct profile { const char *name; struct dpi_recipe recipe; };
-static const struct profile direct={"direct",{0}},
-    midsld={"split-midsld",{.id=1,.count=1,.mods={{.kind=DPI_MOD_SPLIT,.repeats=1}}}},
-    sniext={"split-sniext",{.id=0x80000031u,.count=1,.mods={{.kind=DPI_MOD_SPLIT,.repeats=1,.position=DPI_POS_SNIEXT}}}},
-    disorder={"disorder-midsld",{.id=2,.count=1,.mods={{.kind=DPI_MOD_DISORDER,.repeats=1}}}},
-    endhost={"yv-endhost",{.id=DPI_YV_ENDHOST,.count=1,.mods={{.kind=DPI_MOD_DISORDER,.repeats=1,.position=DPI_POS_ENDHOST}}}},
-    qsplit={"quic-split",{.id=102,.count=1,.mods={{.kind=DPI_MOD_QUIC_SPLIT,.repeats=1}}}},
-    qdisorder={"quic-disorder",{.id=103,.count=1,.mods={{.kind=DPI_MOD_QUIC_DISORDER,.repeats=1}}}};
-static const struct profile *const catalog[BG_LANES][6]={
-    {&direct,&midsld,&sniext,&disorder}, {&direct,&midsld,&sniext,&disorder,&endhost},
-    {&direct,&qsplit,&qdisorder}, {&direct,&qsplit,&qdisorder}
+static const struct profile
+    direct={"direct",{0}},
+    midsld=R("split-midsld",1,1,M(.kind=DPI_MOD_SPLIT,.repeats=1)),
+    disorder=R("disorder-midsld",2,1,M(.kind=DPI_MOD_DISORDER,.repeats=1)),
+    sniext=R("split-sniext",0x80000031u,1,M(.kind=DPI_MOD_SPLIT,.repeats=1,.position=DPI_POS_SNIEXT)),
+    fake=R("fake-md5",3,1,M(.kind=DPI_MOD_FAKE_TLS,.repeats=1,.fooling=DPI_FOOL_MD5)),
+    hostfake=R("hostfake-md5",4,1,M(.kind=DPI_MOD_HOSTFAKE,.repeats=1,.fooling=DPI_FOOL_MD5,.position=1)),
+    fakesplit=R("fake-md5+split",5,2,M(.kind=DPI_MOD_FAKE_TLS,.repeats=1,.fooling=DPI_FOOL_MD5),M(.kind=DPI_MOD_SPLIT,.repeats=1)),
+    fake2split=R("fake-md5x2+split",6,2,M(.kind=DPI_MOD_FAKE_TLS,.repeats=2,.fooling=DPI_FOOL_MD5),M(.kind=DPI_MOD_SPLIT,.repeats=1)),
+    seqovl=R("seqovl-681",7,1,M(.kind=DPI_MOD_SPLIT,.repeats=1,.overlap=681,.position=2)),
+    multidis=R("disorder-ovl1",8,1,M(.kind=DPI_MOD_DISORDER,.repeats=1,.overlap=1)),
+    fakehost=R("fake-md5+hostfake",9,2,M(.kind=DPI_MOD_FAKE_TLS,.repeats=1,.fooling=DPI_FOOL_MD5),M(.kind=DPI_MOD_HOSTFAKE,.repeats=1,.fooling=DPI_FOOL_MD5,.position=1)),
+    fakehostts=R("fake-ts+hostfake",10,2,M(.kind=DPI_MOD_FAKE_TLS,.repeats=1,.fooling=DPI_FOOL_TS),M(.kind=DPI_MOD_HOSTFAKE,.repeats=1,.fooling=DPI_FOOL_MD5,.position=1)),
+    yv08=R("yv08-hostfake-ts",DPI_YV08,1,M(.kind=DPI_MOD_HOSTFAKE,.repeats=1,.fooling=DPI_FOOL_TS,.position=DPI_HOST_GOOGLE_TS)),
+    yvsni=R("yv-sniext-ovl1",DPI_YV_SNIEXT_OV1,1,M(.kind=DPI_MOD_SPLIT,.repeats=1,.position=DPI_POS_SNIEXT_OV1,.overlap=1)),
+    yv681=R("yv-google-681",DPI_YV_GOOGLE_681,1,M(.kind=DPI_MOD_SPLIT,.repeats=1,.position=DPI_POS_GOOGLE_1,.overlap=681)),
+    endhost=R("yv-endhost",DPI_YV_ENDHOST,1,M(.kind=DPI_MOD_DISORDER,.repeats=1,.position=DPI_POS_ENDHOST)),
+    qfake=R("quic-fake",101,1,M(.kind=DPI_MOD_FAKE_QUIC,.repeats=1)),
+    qsplit=R("quic-split",102,1,M(.kind=DPI_MOD_QUIC_SPLIT,.repeats=1)),
+    qdisorder=R("quic-disorder",103,1,M(.kind=DPI_MOD_QUIC_DISORDER,.repeats=1)),
+    qfakedis=R("quic-fake+disorder",104,2,M(.kind=DPI_MOD_FAKE_QUIC,.repeats=1),M(.kind=DPI_MOD_QUIC_DISORDER,.repeats=1)),
+    qfake2dis=R("quic-fakex2+disorder",105,2,M(.kind=DPI_MOD_FAKE_QUIC,.repeats=2),M(.kind=DPI_MOD_QUIC_DISORDER,.repeats=1)),
+    qfake2=R("quic-fakex2",106,1,M(.kind=DPI_MOD_FAKE_QUIC,.repeats=2)),
+    q620=R("yv-quic-default620",DPI_YV_DEFAULT620,1,M(.kind=DPI_MOD_FAKE_QUIC,.repeats=2,.position=DPI_UDP_RAW_DEFAULT620));
+#undef R
+#undef M
+static const struct profile *const catalog[BG_LANES][BG_PROFILES+1]={
+    {&direct,&fakesplit,&fakehost,&fakehostts,&fake2split,&seqovl,&multidis,&hostfake,&fake,&midsld,&disorder,&sniext},
+    {&direct,&yv08,&yvsni,&yv681,&endhost,&fakesplit,&fakehost,&fakehostts,&fake2split,&seqovl,&multidis,&midsld,&disorder},
+    {&direct,&qfake,&qfake2,&qfakedis,&qfake2dis,&qsplit,&qdisorder},
+    {&direct,&q620,&qfake,&qfake2,&qfakedis,&qfake2dis,&qsplit,&qdisorder}
 };
 static const char *const defaults[][BG_HOSTS]={
     {"discord.com","rutracker.org","www.gosuslugi.ru","instagram.com","facebook.com","ntc.party","nalog.ru","lkfl2.nalog.ru","rutube.ru","nnmclub.to","rutor.info","openwrt.org","x.com","forum.ru-board.com","play.google.com","downloads.openwrt.org","raw.githubusercontent.com","esia.gosuslugi.ru"},

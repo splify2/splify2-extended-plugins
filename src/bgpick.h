@@ -5,10 +5,11 @@
 #define BG_GROUPS 2
 #define BG_HOSTS 40
 #define BG_SAMPLE 3
+#define BG_PROFILES 15 /* longest catalog row, without the NULL end */
 #define BG_LANES (BG_GROUPS * 2) /* sites/youtube for TCP, then for QUIC v1 */
-#define BG_ATTEMPT_LIMIT 52u
-#define BG_ROUND_MS 320000u
-#define BG_PACKET_LIMIT 1536u
+#define BG_ATTEMPT_LIMIT 240u
+#define BG_ROUND_MS 1200000u /* 20 min: 3 hosts x ~13 shapes x 4 lanes, 200 ms pacing */
+#define BG_PACKET_LIMIT 6144u
 #define BG_COOLDOWN 900000u
 struct bg_result { unsigned profile,ok,total; uint64_t at; };
 struct bg_group {

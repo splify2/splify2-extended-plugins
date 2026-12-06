@@ -62,8 +62,8 @@ int main(void){
     assert(b.lanes[0].result.ok==2&&b.lanes[0].result.total==2&&b.lanes[0].result.profile==1);
     assert(b.lanes[1].result.ok==1&&b.lanes[1].result.total==1&&b.lanes[1].result.profile==0);
     assert(!bg_default(&b,&t,&g)->count&&g==1);strcpy(t.host,"foo.media.test");assert(!bg_default(&b,&t,&g)->count&&g==1);
-    strcpy(t.host,"notmedia.test");assert(bg_default(&b,&t,&g)->id==1&&g==0);
-    strcpy(t.host,"youtube.com.example");assert(bg_default(&b,&t,&g)->id==1&&g==0);
+    strcpy(t.host,"notmedia.test");assert(bg_default(&b,&t,&g)->id==5&&g==0);
+    strcpy(t.host,"youtube.com.example");assert(bg_default(&b,&t,&g)->id==5&&g==0);
     t.proto=17;assert(!bg_default(&b,&t,&g));t.variant=1;
     assert(bg_default(&b,&t,&g)->id==102&&g==2);strcpy(t.host,"foo.media.test");assert(bg_default(&b,&t,&g)->id==103&&g==3);
     t.variant=2;assert(!bg_default(&b,&t,&g));t.proto=6;t.path_epoch=9;assert(!bg_default(&b,&t,&g));t.path_epoch=1;t.port=8443;assert(!bg_default(&b,&t,&g));
@@ -87,9 +87,9 @@ int main(void){
      * equally for all candidates; no socket is opened. */
     int fd[2];assert(!pipe(fd));struct addr addresses[2][BG_SAMPLE]={0};
     assert(write(fd[1],addresses,sizeof(addresses))==sizeof(addresses));close(fd[1]);
-    b.pipe=fd[0];b.running=b.resolving=true;b.end=10000;b.lane=b.h=b.profile=b.score=b.packets=b.pace=b.attempts=0;memset(b.pending,0,sizeof(b.pending));
+    b.pipe=fd[0];b.running=b.resolving=true;b.end=100000;b.lane=b.h=b.profile=b.score=b.packets=b.pace=b.attempts=0;memset(b.pending,0,sizeof(b.pending));
     bg_tick(&b,800,2,NULL,123,false,0);assert(!b.resolving&&b.h==1&&!b.targets[0][0].family);
     for(unsigned i=1;b.running;++i){assert(i<BG_ATTEMPT_LIMIT);bg_tick(&b,800+200*i,2,NULL,123,false,0);}
-    assert(b.attempts==22 && b.lanes[3].result.at);
+    assert(b.attempts==59 && b.lanes[3].result.at); /* 12x2 + 13 + 7x2 + 8 shapes x hosts */
     bg_close(&b);SSL_CTX_free(b.probes.quic);puts("bgpick: independent winners, control/ties, zero evidence, suffix scope, config, cooldown, DNS and budgets passed");
 }

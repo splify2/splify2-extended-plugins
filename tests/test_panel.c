@@ -12,54 +12,117 @@ static void request(struct live *l,int pair[2],char op,const char *expected) {
     assert(read(pair[0],line,sizeof(line)-1)==(ssize_t)strlen(expected));
     assert(!strcmp(line,expected));
 }
-/* Проверяем обработчик живого движка без NFQUEUE, соединений и подмены времени ОС. */
-static void evidence_cases(struct live *l,const char *path){
-    const unsigned codes[]={403,404,302,200,206};
-    struct dpi_target targets[4];
-    for(unsigned key=0;key<4;++key){
-        struct dpi_target t={.family=4,.proto=(key&1)?17:6,.variant=(key&1),.port=443,.path_epoch=42,.address={192,0,2,1}};
-        strcpy(t.host,key>=2?"rr.googlevideo.com":"www.youtube.com");targets[key]=t;
-        struct dpi_recipe pool[DPI_MAX_CANDIDATES];assert(dpi_compose(t.proto,NULL,pool));
-        const struct dpi_leg direct={.target=t};
-        struct dpi_leg leg={.id=2,.target=t,.recipe=pool[0],.deadline_ms=1000,.used=true};
-        for(unsigned i=0;i<sizeof(codes)/sizeof(*codes);++i){
-            struct dpi_probe_result reply={.certificate_ok=true,.tls_exchange_ok=true,.status=codes[i]};
-            if(reply.status==200||reply.status==206){reply.unique_bytes=i==3?0:65535;reply.body_complete=reply.exchange_ok=true;}
-            l->job=l->baseline=true;l->bulk=(i==2);l->winner=false;
-            probe_event(l,&direct,&reply,false,100);assert(l->job&&l->baseline);
-            probe_event(l,&direct,&reply,true,101);assert(l->job&&!l->baseline);
-            reply.modification_applied=true;l->picker.legs[0]=leg;
-            probe_event(l,&leg,&reply,false,102);assert(!l->winner&&l->picker.legs[0].used);
-            probe_event(l,&leg,&reply,true,103);
-            struct dpi_cache_entry *c=dpi_pick_slot(&l->picker,&t);
-            assert(!l->job&&!l->picker.legs[0].used&&!c->confirmed&&!c->winner.id);
-            assert(c->evidence.reason==DPI_R_UNSUITABLE&&c->evidence.status==codes[i]&&c->evidence.recipe==leg.recipe.id);
-            struct dpi_mod_history empty={0};assert(!memcmp(&empty,&c->history,sizeof(empty)));
-        }
-        l->job=true;l->bulk=false;l->direct=(struct dpi_probe_result){0};
-        struct dpi_probe_result proof={.certificate_ok=true,.handshake_only=true};
-        if(key==0){proof=(struct dpi_probe_result){.status=206,.certificate_ok=true,.body_complete=true,.exchange_ok=true,
-            .tls_exchange_ok=true,.modification_applied=true,.unique_bytes=65536};l->picker.legs[0]=leg;
-            probe_event(l,&leg,&proof,true,200);assert(dpi_pick_slot(&l->picker,&t)->confirmed);
-        }else if(key==1){proof=(struct dpi_probe_result){.status=200,.certificate_ok=true,.body_complete=true,.exchange_ok=true,
-            .tls_exchange_ok=true,.unique_bytes=65536};probe_event(l,&direct,&proof,true,200);
-        }else if(key==2){
-            struct dpi_cache_entry *old=dpi_pick_slot(&l->picker,&t);old->winner=pool[0];old->expires_ms=500;old->learned_until_ms=1000;
-            probe_event(l,&direct,&proof,true,200);assert(!dpi_pick_exact_prior(&l->picker,&t,201));}
-        else{l->direct.failure=DPI_PROBE_FAILURE_TIMEOUT;proof.modification_applied=true;
-            l->picker.legs[0]=leg;probe_event(l,&leg,&proof,true,200);}
-        assert(!l->job);
+/* Test the actual live result handler without NFQUEUE, privileged sockets or external peers. */
+static struct dpi_recipe recipe_for(uint8_t proto,unsigned id){
+    struct dpi_recipe pool[DPI_MAX_CANDIDATES];unsigned n=dpi_compose(proto,NULL,pool);
+    for(unsigned i=0;i<n;++i)if(pool[i].id==id)return pool[i];
+    assert(!"missing fixture recipe");return (struct dpi_recipe){0};
+}
+static struct dpi_leg episode(struct live *l,struct dpi_target t,unsigned recipe,uint64_t now){
+    l->target=t;l->job=l->baseline=true;l->winner=l->bulk=false;l->direct=(struct dpi_probe_result){0};
+    l->started=now;l->deadline=now+100;l->count=l->next=1;
+    struct dpi_leg leg={.id=2,.target=t,.recipe=recipe_for(t.proto,recipe),.deadline_ms=l->deadline,.used=true};
+    l->picker.legs[0]=leg;return leg;
+}
+static void direct(struct live *l,const struct dpi_leg *leg,const struct dpi_probe_result *r,uint64_t now){
+    const struct dpi_leg control={.target=leg->target};probe_event(l,&control,r,true,now);
+}
+static void evidence_cases(struct live *l){
+    static const struct {const char *host;unsigned recipe,status;uint64_t bytes;} cases[]={
+        {"googleads.g.doubleclick.net",2,301,0},{"static.doubleclick.net",2,301,251},
+        {"static.doubleclick.net",101,301,251},{"accounts.youtube.com",2,404,17},
+        {"accounts.youtube.com",101,404,1561},{"gateway.discord.gg",4,404,9},
+        {"status.discord.com",4,301,0},{"status.discord.com",101,301,251},
+        {"discord.com",101,200,66530},{"rr.googlevideo.com",2,206,3},
+        {"rr.googlevideo.com",2,206,65536},
+    };
+    struct dpi_target targets[sizeof(cases)/sizeof(*cases)];
+    struct dpi_probe_result silent={.failure=DPI_PROBE_FAILURE_TIMEOUT};
+    for(unsigned i=0;i<sizeof(cases)/sizeof(*cases);++i){
+        bool quic=cases[i].recipe==101;
+        struct dpi_target t={.family=4,.proto=quic?17:6,.variant=quic?1:0,.port=443,.path_epoch=42,.address={192,0,2,1+i}};
+        strcpy(t.host,cases[i].host);targets[i]=t;
+        struct dpi_leg leg=episode(l,t,cases[i].recipe,100);
+        if(i&1)silent.failure=DPI_PROBE_FAILURE_TRANSPORT;else silent.failure=DPI_PROBE_FAILURE_TIMEOUT;
+        direct(l,&leg,&silent,101);assert(l->job&&!l->baseline);
+        struct dpi_probe_result reply={.status=cases[i].status,.unique_bytes=cases[i].bytes,.body_complete=true,
+            .certificate_ok=true,.tls_exchange_ok=true,.exchange_ok=true,.modification_applied=true};
+        probe_event(l,&leg,&reply,false,102);assert(!l->winner&&l->picker.legs[0].used);
+        probe_event(l,&leg,&reply,true,103);
+        round_start(l,200); /* A completed HTTP candidate must not fall through to exhaustion. */
+        const struct dpi_cache_entry *c=dpi_pick_cached(&l->picker,&t,200);
+        assert(!l->job&&l->winner&&c&&c->confirmed&&!c->exhaustions&&c->winner.id==leg.recipe.id);
+        assert(c->evidence.reason==DPI_R_CONFIRMED&&c->evidence.status==cases[i].status&&c->evidence.bytes==cases[i].bytes);
+        unsigned stage=i==9?DPI_STAGE_HANDSHAKE:DPI_STAGE_BODY;
+        assert(c->history.outcomes[0].stage==stage);
     }
-    assert(!dpi_state_save(path,&l->picker,201,1000000));dpi_picker_reset(&l->picker);
-    assert(dpi_state_load(path,&l->picker,42,1,1000001)==4);
-    const enum dpi_reason expected[]={DPI_R_CONFIRMED,DPI_R_DIRECT_BODY,DPI_R_HANDSHAKE_ONLY,DPI_R_HANDSHAKE_ONLY};
-    for(unsigned key=0;key<4;++key){const struct dpi_cache_entry *c=dpi_pick_slot(&l->picker,&targets[key]);
-        assert(c->confirmed==(key==0)&&c->evidence.reason==expected[key]);
-        assert((c->evidence.recipe==0)==(key==1||key==2));assert(c->evidence.bytes==(key<2?65536:0));}
-    dpi_picker_reset(&l->picker);
-    assert(dpi_state_load(path,&l->picker,42,10,1000000+DPI_TLS_LEARNED_MS+1)==1);
-    assert(dpi_pick_count(&l->picker)==1&&!dpi_pick_slot(&l->picker,&targets[0])->evidence.reason);
-    dpi_picker_reset(&l->picker);
+    struct dpi_target t={.host="rr2.googlevideo.com",.family=4,.proto=6,.port=443,.path_epoch=42,.address={192,0,2,19}};
+    struct dpi_leg leg=episode(l,t,2,200);direct(l,&leg,&silent,201);
+    const struct dpi_probe_result tls={.certificate_ok=true,.tls_exchange_ok=true,.handshake_only=true,.modification_applied=true};
+    probe_event(l,&leg,&tls,true,202);
+    const struct dpi_cache_entry *c=dpi_pick_cached(&l->picker,&t,203);
+    assert(!l->job&&c&&!c->confirmed&&c->winner.id==2&&c->evidence.reason==DPI_R_HANDSHAKE_ONLY);
+    assert(c->expires_ms==202+DPI_PROVISIONAL_MS);
+    assert(!dpi_pick_cached(&l->picker,&t,202+DPI_PROVISIONAL_MS));
+
+    /* A TLS handshake completed before the deadline can still serve as a trial if HTTP times out. */
+    struct dpi_target delayed={.host="status.discord.com",.family=4,.proto=17,.variant=1,.port=443,.path_epoch=42,.address={192,0,2,20}};
+    leg=episode(l,delayed,101,200);direct(l,&leg,&silent,201);
+    struct dpi_probe_result timeout=tls;timeout.failure=DPI_PROBE_FAILURE_TIMEOUT;timeout.handshake_ms=220;
+    probe_event(l,&leg,&timeout,true,300);
+    c=dpi_pick_cached(&l->picker,&delayed,301);assert(c&&!c->confirmed&&c->evidence.reason==DPI_R_HANDSHAKE_ONLY);
+
+    /* The selected QUIC recipe is usable only for exactly the learned tuple. */
+    struct dpi_target discord=targets[8],other=discord;
+    assert(dpi_pick_cached(&l->picker,&discord,301)->winner.id==101);
+    other.path_epoch++;assert(!dpi_pick_cached(&l->picker,&other,301));other=discord;
+    other.variant=2;assert(!dpi_pick_cached(&l->picker,&other,301));other=discord;
+    other.proto=6;other.variant=0;assert(!dpi_pick_cached(&l->picker,&other,301));other=discord;
+    other.address[3]++;assert(!dpi_pick_cached(&l->picker,&other,301));
+
+    char dir[]="/tmp/recheck-panel-checkpoint-XXXXXX",parent[160],path[200];assert(mkdtemp(dir));
+    snprintf(parent,sizeof(parent),"%s/recheck",dir);snprintf(path,sizeof(path),"%s/recheck.checkpoint",parent);
+    l->state=path;
+    /* Even a busy loop must commit the first snapshot; no 5-minute startup delay. */
+    l->job=true;checkpoint_tick(l,310,1000000);assert(access(path,F_OK)<0&&errno==ENOENT);
+    checkpoint_tick(l,10310,1010000);assert(!l->state_dirty&&!access(path,F_OK));l->job=false;
+    l->state_dirty=true;checkpoint_tick(l,10311,1010001);assert(l->state_dirty); /* write throttled */
+    struct dpi_picker loaded;dpi_picker_init(&loaded);
+    assert(!dpi_state_load(path,&loaded,43,20,1010001));
+    assert(dpi_state_load(path,&loaded,42,20,1010001)==(int)(sizeof(cases)/sizeof(*cases)+2));
+    c=dpi_pick_cached(&loaded,&discord,20);assert(c&&c->confirmed&&c->winner.id==101&&c->evidence.reason==DPI_R_CONFIRMED);
+    assert(c->evidence.status==200&&c->evidence.bytes==66530);
+    c=dpi_pick_cached(&loaded,&t,20);assert(c&&!c->confirmed&&c->winner.id==2);
+    dpi_picker_free(&loaded);assert(!unlink(path));assert(!rmdir(parent));assert(!rmdir(dir));
+    l->state=NULL;l->state_next_ms=0;dpi_picker_reset(&l->picker);
+
+    /* Guard cases: same control response, missing modification, incomplete body, untrusted TLS. */
+    const unsigned codes[]={301,404,200,206};
+    for(unsigned i=0;i<sizeof(codes)/sizeof(*codes);++i){
+        leg=episode(l,discord,101,400);
+        struct dpi_probe_result reply={.status=codes[i],.unique_bytes=i*251,.body_complete=true,
+            .certificate_ok=true,.tls_exchange_ok=true,.exchange_ok=true};
+        direct(l,&leg,&reply,401);assert(l->job&&!l->baseline);
+        reply.modification_applied=true;probe_event(l,&leg,&reply,true,402);
+        c=dpi_pick_slot(&l->picker,&discord);assert(!l->job&&!c->winner.id&&!c->exhaustions&&c->evidence.reason==DPI_R_UNSUITABLE);
+    }
+    for(unsigned i=0;i<3;++i){
+        leg=episode(l,discord,101,500);direct(l,&leg,&silent,501);
+        struct dpi_probe_result reply={.status=404,.unique_bytes=65536,.body_complete=i!=1,.certificate_ok=i!=2,
+            .tls_exchange_ok=true,.exchange_ok=true,.modification_applied=i!=0};
+        probe_event(l,&leg,&reply,true,502);
+        assert(!l->winner&&!dpi_pick_cached(&l->picker,&discord,503)&&l->job);
+    }
+    round_start(l,600);assert(!l->job&&dpi_pick_slot(&l->picker,&discord)->exhaustions==1);
+    leg=episode(l,discord,101,700);direct(l,&leg,&tls,701);
+    assert(!l->job&&!dpi_pick_cached(&l->picker,&discord,702));
+    leg=episode(l,discord,101,800);direct(l,&leg,&silent,801);
+    struct dpi_leg mismatch=leg;mismatch.target.variant=2;
+    probe_event(l,&mismatch,&tls,true,802);assert(!l->winner&&l->picker.legs[0].used);
+    mismatch=leg;mismatch.target.path_epoch++;
+    probe_event(l,&mismatch,&tls,true,802);assert(!l->winner&&l->picker.legs[0].used);
+    bulk_stop(l);dpi_picker_reset(&l->picker);
+    puts("live HTTP 301/404, handshake trial, exact QUIC key and checkpoint scheduling passed");
 }
 int main(void) {
     static struct live l;
@@ -68,7 +131,7 @@ int main(void) {
     l.queue.fd=dup(pair[0]);l.watch.fd=dup(pair[1]);
     for(unsigned i=0;i<DPI_MAX_LEGS;++i)l.probes.legs[i].fd=-1;
     dpi_monitor_init(&l.monitor,42);dpi_picker_init(&l.picker);
-    evidence_cases(&l,path);
+    evidence_cases(&l);
     struct dpi_cache_entry entry={.used=true,.target={.host="unit.example",.family=4,.proto=6,.path_epoch=42},.winner={.id=1},.expires_ms=1000};
     dpi_pick_restore(&l.picker,&entry);l.job=true;l.state_dirty=true;
     l.queue.received=4000000000ULL;l.queue.verdicts=4000000000ULL;l.watch.received=123;l.watch.verdicts=123;l.probes_started=5;

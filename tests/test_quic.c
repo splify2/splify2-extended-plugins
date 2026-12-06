@@ -298,6 +298,17 @@ static void h3(void) {
     memset(&parser, 0, sizeof(parser));
     assert(!dpi_h3_feed(&parser, stream, off - 1) && !dpi_h3_finished(&parser));
     assert(!dpi_h3_feed(&parser, stream + off - 1, 1) && dpi_h3_finished(&parser));
+    /* Final 301/404 HEADERS do not suffice; consume the DATA frame too. */
+    const uint8_t h301[]={1,8,0,0,0x5f,9,3,'3','0','1',0,3,'a','b','c'};
+    const uint8_t h404[]={1,3,0,0,0xdb,0,3,'a','b','c'};
+    const uint8_t *errors[]={h301,h404};
+    const size_t sizes[]={sizeof(h301),sizeof(h404)};
+    for(unsigned i=0;i<2;++i){
+        memset(&parser,0,sizeof(parser));
+        assert(!dpi_h3_feed(&parser,errors[i],sizes[i]-1)&&!dpi_h3_finished(&parser));
+        assert(!dpi_h3_feed(&parser,errors[i]+sizes[i]-1,1)&&dpi_h3_finished(&parser));
+        assert(parser.status==(i?404u:301u)&&parser.body_bytes==3);
+    }
     const uint8_t dynamic[] = {1, 0, 0xd9};
     assert(dpi_h3_qpack(dynamic, sizeof(dynamic), &status, &length, &known) == -1);
     const uint8_t eos[] = {0, 0, 0x54, 0x84, 0xff, 0xff, 0xff, 0xff};

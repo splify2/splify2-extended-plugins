@@ -19,32 +19,47 @@ static void tls_cases(void){
     assert(X509_set_issuer_name(cert,subject)&&X509_set_pubkey(cert,key)&&X509_sign(cert,key,EVP_sha256())>0);
     assert(SSL_CTX_use_certificate(server,cert)&&SSL_CTX_use_PrivateKey(server,key));
     SSL_CTX_set_verify(client,SSL_VERIFY_PEER,NULL);assert(X509_STORE_add_cert(SSL_CTX_get_cert_store(client),cert));
-    const char *replies[]={NULL,NULL,"HTTP/1.1 403 Forbidden\r\n\r\n","HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n",
-        "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nabc","HTTP/1.1 206 Partial Content\r\nContent-Length: 3\r\n\r\nabc"};
+    static const struct {const char *response;unsigned status,bytes;enum dpi_probe_failure failure;} replies[]={
+        {NULL,0,0,0},{NULL,0,0,DPI_PROBE_FAILURE_CERTIFICATE},
+        {"HTTP/1.1 403 Forbidden\r\n\r\n",403,0,0},
+        {"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n",200,0,0},
+        {"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nabc",200,3,0},
+        {"HTTP/1.1 206 Partial Content\r\nContent-Length: 3\r\n\r\nabc",206,3,0},
+        {"HTTP/1.1 301 Moved\r\nLocation: https://other.test/\r\nContent-Length: 3\r\n\r\nabc",301,3,0},
+        {"HTTP/1.1 404 Missing\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\n\r\n",404,3,0},
+        {"HTTP/1.1 404 Missing\r\nContent-Length: 5\r\n\r\nabc",404,3,DPI_PROBE_FAILURE_APPLICATION},
+        {"HTTP/1.1 301 Moved\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n",301,3,DPI_PROBE_FAILURE_APPLICATION},
+        {"HTTP/1.1 103 Early Hints\r\n\r\nHTTP/1.1 204 No Content\r\n\r\n",204,0,0},
+        {"HTTP/1.1 304 Not Modified\r\nContent-Length: 12345\r\n\r\n",304,0,0},
+        {"",0,0,DPI_PROBE_FAILURE_TIMEOUT},
+    };
     for(unsigned i=0;i<sizeof(replies)/sizeof(*replies);++i){
+        const char *response=replies[i].response;
         struct dpi_probes ps={0};struct dpi_probe *p=&ps.legs[0];struct observed o={0};
-        p->fd=-1;p->stage=DPI_PROBE_TLS;p->leg.target.proto=6;p->leg.deadline_ms=1000;
+        p->fd=-1;p->stage=DPI_PROBE_TLS;p->leg.target.proto=6;p->leg.deadline_ms=100;
         p->tls=SSL_new(client);SSL *peer=SSL_new(server);BIO *a=NULL,*b=NULL;
         assert(peer&&p->tls&&BIO_new_bio_pair(&a,0,&b,0)==1);
         SSL_set_bio(p->tls,a,a);SSL_set_bio(peer,b,b);SSL_set_accept_state(peer);
         assert(SSL_set1_host(p->tls,i==1?"wrong.test":"rr.googlevideo.com"));
-        if(replies[i]){strcpy(p->request,"GET /fixture HTTP/1.1\r\n\r\n");p->request_length=strlen(p->request);}
+        if(response){strcpy(p->request,"GET /fixture HTTP/1.1\r\n\r\n");p->request_length=strlen(p->request);}
         bool sent=false;
-        for(unsigned tick=1;tick<100&&!o.done;++tick){
+        for(unsigned tick=1;tick<=100&&!o.done;++tick){
             dpi_probe_step(&ps,0,POLLIN|POLLOUT,tick,observe,&o);
             if(o.done)break;
             if(!SSL_is_init_finished(peer))(void)SSL_accept(peer);
-            if(replies[i]&&SSL_is_init_finished(peer)&&!sent){char buf[256];int n=SSL_read(peer,buf,sizeof(buf));
+            if(response&&SSL_is_init_finished(peer)&&!sent){char buf[256];int n=SSL_read(peer,buf,sizeof(buf));
                 if(n>0){assert((size_t)n==p->request_length&&!memcmp(buf,p->request,(size_t)n));
-                    assert(SSL_write(peer,replies[i],(int)strlen(replies[i]))==(int)strlen(replies[i]));
-                    (void)SSL_shutdown(peer);sent=true;}}
+                    if(*response){assert(SSL_write(peer,response,(int)strlen(response))==(int)strlen(response));
+                        (void)SSL_shutdown(peer);}
+                    sent=true;}}
         }
         assert(o.done);const struct dpi_probe_result *r=&o.result;
-        if(i==1){assert(r->failure==DPI_PROBE_FAILURE_CERTIFICATE&&!r->handshake_only&&!r->certificate_ok);}
-        else if(i==0){assert(r->certificate_ok&&r->handshake_only&&!r->body_complete&&!r->exchange_ok&&!r->status);}
-        else{assert(sent&&r->certificate_ok&&!r->failure&&!r->handshake_only&&r->tls_exchange_ok);
-            assert(r->status==(i==2?403:i==5?206:200)&&r->body_complete==(i>2)&&r->exchange_ok==(i>2));
-            assert(r->unique_bytes==(i>=4?3u:0u));}
+        bool complete=response&&!replies[i].failure;
+        assert(r->failure==replies[i].failure&&r->status==replies[i].status&&r->unique_bytes==replies[i].bytes);
+        assert(r->body_complete==complete&&r->exchange_ok==complete);
+        assert(r->certificate_ok==(i!=1)&&r->tls_exchange_ok==(i!=1));
+        assert(r->handshake_only==(i==0||(response&&!*response)));
+        if(response)assert(sent);
         SSL_free(peer);
     }
     X509_free(cert);EVP_PKEY_free(key);EVP_PKEY_CTX_free(gen);SSL_CTX_free(client);SSL_CTX_free(server);

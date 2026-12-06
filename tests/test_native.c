@@ -155,7 +155,7 @@ static void take_family(void *ctx,const struct dpi_family_prior *f) {*(struct dp
 static void family_state(void){
     static struct dpi_picker p,q;dpi_picker_init(&p);dpi_picker_init(&q);
     struct dpi_recipe r;assert(!dpi_recipe_parse("fake:md5,disorder",&r));
-    struct dpi_probe_result proof={.modification_applied=true,.exchange_ok=true,.certificate_ok=true,.body_complete=true,.unique_bytes=DPI_CONFIRM_BYTES};
+    struct dpi_probe_result proof={.status=200,.modification_applied=true,.exchange_ok=true,.certificate_ok=true,.body_complete=true,.unique_bytes=DPI_MEDIA_BODY_BYTES};
     struct dpi_target t={.family=4,.proto=6,.port=443,.path_epoch=9};t.address[0]=203;
     for(unsigned i=0;i<4;++i){t.address[3]=(uint8_t)(i+1);snprintf(t.host,sizeof(t.host),"r%u.googlevideo.com",i);
         struct dpi_cache_entry c={.used=true,.target=t,.winner=r,.expires_ms=10000};dpi_pick_restore(&p,&c);

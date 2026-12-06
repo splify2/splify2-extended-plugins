@@ -303,12 +303,12 @@ def inside(binary):
                 wait('event=control-incompatible ',3)
                 if 'event=switch-provisional ' in log.read_text():raise RuntimeError('certificate mismatch learned as success')
                 stop_daemon()
-                # A successful small response stays provisional; it must not count as bulk confirmation.
+                # A complete small reply confirms reachability after a silent direct control.
                 subprocess.run(['nft','add','rule','inet','dpi_test','emulate_dpi','ip','daddr','127.0.0.1','tcp','dport','8443','ip','length','>','300','@th,256,8','0x16','drop'],check=True,capture_output=True)
                 mode.update(bytes=4,advertised=4,stall=0)
                 seed=['--learn','--seed-host','dpi.test','--seed-ip','127.0.0.1','--seed-port','8443']
-                start(seed);wait('event=provisional-only ',6)
-                if 'event=confirmed ' in log.read_text():raise RuntimeError('short body confirmed as bulk success')
+                start(seed);text=wait('event=confirmed ',6)
+                assert 'reason=11 status=200 bytes=4' in text,text
                 stop_daemon()
                 # A partial large body must not win and cancel another candidate.
                 mode.update(bytes=20000,advertised=65536,stall=6)
@@ -319,14 +319,14 @@ def inside(binary):
                 start(seed);wait('event=confirmed ',6);stop_daemon()
                 mode['chunked']=False
                 mode['padding']=0
-                # CDN root-path 404 proves TLS reachability, never application body success.
+                # HTTP 404 is a valid, complete application response, not an HTTP probe failure.
                 mode.update(bytes=4,advertised=4,status=404)
-                start(seed);wait('event=provisional-only ',6)
-                if 'event=confirmed ' in log.read_text():raise RuntimeError('HTTP error body confirmed as application success')
+                start(seed);text=wait('event=confirmed ',6)
+                assert 'reason=11 status=404 bytes=4' in text,text
                 stop_daemon();mode['status']=200
                 mode.update(bytes=65536,advertised=65536,stall=0)
                 subprocess.run(['nft','flush','chain','inet','dpi_test','emulate_dpi'],check=True,capture_output=True)
-                # Root 403 confirms CA/TLS only. Four names build a separate
+                # Four confirmed names on this CDN build a separate
                 # candidate; real clients to a fresh hostname need no reset.
                 subprocess.run(['nft','add','rule','inet','dpi_test','emulate_dpi','ip','daddr','127.0.0.1','tcp','dport','8443','ip','length','>','300','@th,256,8','0x16','drop'],check=True,capture_output=True)
                 # Make split deterministically faster than disorder: the peer
@@ -378,7 +378,7 @@ add rule inet dpi_test adaptive_dpi ip daddr 127.0.0.1 tcp dport 8443 tcp flags 
                 text=wait('event=confirmed ',12)
                 measurements['adaptive_rejection_axis_cold_ms']=round((time.monotonic()-before)*1000,2)
                 assert 'event=interaction-candidate-added ' in text,text
-                assert any('event=switch-provisional ' in line and line.endswith(('recipe=13','recipe=14')) for line in text.splitlines()),text
+                assert any('event=confirmed ' in line and line.endswith(('recipe=13','recipe=14')) for line in text.splitlines()),text
                 cached=curl();assert cached.returncode==0 and cached.stdout==b'x'*65536,cached.stderr
                 stop_daemon()
                 # Learned parameters, rather than the generator's pool ID,
@@ -399,7 +399,7 @@ add rule inet dpi_test adaptive_dpi ip daddr 127.0.0.1 tcp dport 8443 tcp flags 
                         start(['--learn','--seed-host',name,'--seed-ip','127.0.0.1','--seed-port','8443','--state',str(pred_state)],None if predict else {'STEER_DPI_NO_PREDICT':'1'})
                         text=wait('event=confirmed ',16)
                         times.append(round((time.monotonic()-before)*1000));probe_counts.append(text.count('event=probe-start '))
-                        winner=[line for line in text.splitlines() if line.startswith('event=switch-provisional ')][0].split('recipe=')[1]
+                        winner=[line for line in text.splitlines() if line.startswith('event=confirmed ')][0].split('recipe=')[1]
                         first_recipes.append(int(winner));stop_daemon()
                     tag='prediction_on' if predict else 'prediction_off'
                     measurements[tag+'_cold_ms']=times;measurements[tag+'_probes']=probe_counts

@@ -12,7 +12,7 @@ static void predict_key(const struct dpi_target *,unsigned klass,struct dpi_pred
 struct family_keys { unsigned count;char key[3][254]; };
 static void keys_of(const struct dpi_target *,struct family_keys *);
 static struct dpi_family_prior *family_at(const struct dpi_picker *,const struct dpi_target *,const char *key);
-static bool equal(const struct dpi_target *a, const struct dpi_target *b) {
+bool dpi_target_equal(const struct dpi_target *a, const struct dpi_target *b) {
     return a->family == b->family && a->proto == b->proto && a->variant==b->variant && a->port == b->port &&
            a->path_epoch == b->path_epoch && !memcmp(a->address, b->address, 16) &&
            !strncmp(a->host, b->host, sizeof(a->host));
@@ -51,7 +51,7 @@ static uint64_t hash_host(const struct dpi_picker *p,const struct dpi_target *t)
 static struct dpi_cache_entry *find(const struct dpi_picker *p,const struct dpi_target *t) {
     if(!p->cache_buckets)return NULL;
     for(struct dpi_cache_entry *c=p->cache[hash_target(p,t)&(p->cache_buckets-1)];c;c=c->next)
-        if(c->used&&equal(&c->target,t))return c;
+        if(c->used&&dpi_target_equal(&c->target,t))return c;
     return NULL;
 }
 static void host_link(struct dpi_picker *p,struct dpi_cache_entry *c) {
@@ -209,7 +209,7 @@ void dpi_pick_observed(struct dpi_picker *p,const struct dpi_target *t,const str
  * поиска и паузы; или опыт без победителя, которым неделю не пользовались. */
 static bool dead(const struct dpi_picker *p,const struct dpi_cache_entry *c,uint64_t now) {
     if(c->evidence.until_ms>now||c->cooldown_ms>now||c->rechecking||c->trial_started_ms||c->training_rounds)return false;
-    for(unsigned i=0;i<DPI_MAX_LEGS;++i)if(p->legs[i].used&&equal(&p->legs[i].target,&c->target))return false;
+    for(unsigned i=0;i<DPI_MAX_LEGS;++i)if(p->legs[i].used&&dpi_target_equal(&p->legs[i].target,&c->target))return false;
     if(!c->winner.id){ /* история без победителя живёт неделю после последнего использования */
         return c->last_used_ms&&c->last_used_ms<=now&&now-c->last_used_ms>=DPI_LEARNED_MS;}
     return c->expires_ms<=now&&c->learned_until_ms<=now;
@@ -245,7 +245,7 @@ int dpi_pick_begin(struct dpi_picker *p, const struct dpi_target *t, bool cold,
     if (now >= deadline) return -1;
     unsigned free_slots = 0;
     for (unsigned i = 0; i < DPI_MAX_LEGS; ++i) {
-        if (p->legs[i].used && equal(&p->legs[i].target, t)) return -1;
+        if (p->legs[i].used && dpi_target_equal(&p->legs[i].target, t)) return -1;
         if (!p->legs[i].used) ++free_slots;
     }
     if (!free_slots) return -1;
@@ -322,7 +322,8 @@ int dpi_pick_result(struct dpi_picker *p, uint32_t id, const struct dpi_probe_re
         struct dpi_leg *leg = &p->legs[i];
         if (!leg->used || leg->id != id) continue;
         leg->used = false;
-        if (now >= leg->deadline_ms || !r->modification_applied ||
+        bool timely_tls=r->handshake_only&&r->handshake_ms&&r->handshake_ms<leg->deadline_ms;
+        if ((now >= leg->deadline_ms&&!timely_tls) || !r->modification_applied ||
             (!r->exchange_ok && !((leg->target.proto==6||(leg->target.proto==17&&leg->target.variant<=2))&&r->tls_exchange_ok)) || !(r->certificate_ok||(leg->target.proto==17&&leg->target.variant==3&&r->reply_correlated))) return 0;
         struct dpi_cache_entry *c = entry(p, &leg->target);
         if(now>p->clock_ms)p->clock_ms=now;
@@ -335,7 +336,7 @@ int dpi_pick_result(struct dpi_picker *p, uint32_t id, const struct dpi_probe_re
         c->learned_until_ms=after(now,leg->target.variant>=3?DPI_UDP_LEARNED_MS:keep?DPI_LEARNED_MS:DPI_TLS_LEARNED_MS);
         if (!keep) { c->confirmed = false; c->expires_ms = after(now, DPI_PROVISIONAL_MS); }
         for (unsigned j = 0; j < DPI_MAX_LEGS; ++j) {
-            if (p->legs[j].used && equal(&p->legs[j].target, &leg->target)) {
+            if (p->legs[j].used && dpi_target_equal(&p->legs[j].target, &leg->target)) {
                 c->backup = p->legs[j].recipe; /* candidate, not proven backup */
                 p->legs[j].used = false; /* adapter must cancel sibling sockets */
             }
@@ -555,7 +556,7 @@ bool dpi_pick_folded(const struct dpi_picker *p,const struct dpi_cache_entry *c,
     for(unsigned i=0;i<DPI_OUTCOMES;++i){const struct dpi_outcome *o=&c->history.outcomes[i];
         if(o->signature==signature&&o->trials>o->successes)return false;
     }
-    for(unsigned i=0;i<DPI_MAX_LEGS;++i)if(p->legs[i].used&&equal(&p->legs[i].target,&c->target))return false;
+    for(unsigned i=0;i<DPI_MAX_LEGS;++i)if(p->legs[i].used&&dpi_target_equal(&p->legs[i].target,&c->target))return false;
     const struct dpi_family_prior *f=family_for(p,&c->target);
     return f&&f->expires_ms>now&&f->expires_ms>=c->learned_until_ms&&
            f->members>=DPI_FAMILY_MEMBERS&&!f->conflicts&&dpi_recipe_signature(&f->winner)==signature;
@@ -563,8 +564,8 @@ bool dpi_pick_folded(const struct dpi_picker *p,const struct dpi_cache_entry *c,
 int dpi_pick_confirm(struct dpi_picker *p, const struct dpi_target *t,
                      uint32_t recipe_id, const struct dpi_probe_result *r, uint64_t now) {
     const struct dpi_cache_entry *found = dpi_pick_cached(p, t, now);
-    if (!found || r->progress_only || t->variant>=3 || found->winner.id != recipe_id || !r->modification_applied || !r->exchange_ok || !r->certificate_ok ||
-        !r->body_complete || r->unique_bytes < DPI_CONFIRM_BYTES) return 0;
+    if (!found || r->progress_only || t->variant>=3 || found->winner.id != recipe_id ||
+        !r->modification_applied || !dpi_probe_http_complete(r)) return 0;
     struct dpi_cache_entry *c = entry(p, t);
     c->confirmed = true; c->trial_started_ms=0; c->expires_ms = after(now, 1800000);
     c->learned_until_ms=after(now,DPI_LEARNED_MS);
@@ -613,7 +614,7 @@ void dpi_pick_invalidate(struct dpi_picker *p, const struct dpi_target *t, uint6
         c->family_denied=true;++p->stats.family_rollbacks;
     }
     for (unsigned i = 0; i < DPI_MAX_LEGS; ++i)
-        if (p->legs[i].used && equal(&p->legs[i].target, t)) p->legs[i].used = false;
+        if (p->legs[i].used && dpi_target_equal(&p->legs[i].target, t)) p->legs[i].used = false;
 }
 
 const struct dpi_mod_history *dpi_pick_history(const struct dpi_picker *p,const struct dpi_target *t) {

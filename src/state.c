@@ -96,10 +96,25 @@ static int sync_directory(const char *path) {
     free(copy);
     return status<0&&errno!=EINVAL&&errno!=EROFS?-1:0; /* не все файловые системы дают fsync каталога */
 }
+/* The caller chooses flash or runtime storage. Only create the immediate
+ * configured parent, without ever redirecting to a different checkpoint. */
+static int create_parent(const char *path) {
+    char *dir=strdup(path);if(!dir)return -1;
+    char *slash=strrchr(dir,'/');
+    if(!slash||slash==dir){free(dir);errno=ENOENT;return -1;}
+    *slash=0;
+    int rc=mkdir(dir,0700),saved=errno;
+    free(dir);errno=saved;
+    return rc&&saved!=EEXIST?-1:0;
+}
 int dpi_state_save(const char *path,const struct dpi_picker *p,uint64_t mono,uint64_t wall) {
     size_t length=strlen(path)+16;char *temp=malloc(length);if(!temp){errno=ENOMEM;return -1;}
     snprintf(temp,length,"%s.tmp.XXXXXX",path);
-    int fd=mkostemp(temp,O_CLOEXEC);if(fd<0){free(temp);return -1;}
+    int fd=mkostemp(temp,O_CLOEXEC);
+    if(fd<0&&errno==ENOENT&&!create_parent(path)){
+        snprintf(temp,length,"%s.tmp.XXXXXX",path);fd=mkostemp(temp,O_CLOEXEC);
+    }
+    if(fd<0){free(temp);return -1;}
     FILE *f=fdopen(fd,"w");if(!f){close(fd);unlink(temp);free(temp);return -1;}
     static char buffer[1<<16]; /* записи пишутся потоком, размер файла не ограничен */
     setvbuf(f,buffer,_IOFBF,sizeof(buffer));

@@ -76,7 +76,7 @@ def inside(binary):
       body=received.split(b'\r\n\r\n',1)[1]
       assert len(body)==(20800 if partial else 65536)
       text=log.read_text()
-      if control:assert ('bulk-control-inconclusive' if control=='short' else 'bulk-control-healthy') in text,text
+      if control:assert 'bulk-control-healthy' in text,text
       else:assert ('event=bulk-stall-suspected' in text)==partial,text
       assert 'client-reset' not in text and 'probe-start' not in text,text
       results['partial_body_bytes' if partial else 'complete_body_bytes']=len(body)
@@ -129,7 +129,7 @@ add rule inet recheck_watch_test md5_input ip daddr 127.0.0.1 tcp dport 8443 met
           received+=chunk
         except (OSError,ssl.SSLError):reset=True
       end=time.monotonic()+3
-      expected='bulk-switch-confirmed' if control=='wire' else 'bulk-control-inconclusive' if control=='short' else 'bulk-control-healthy'
+      expected='bulk-switch-confirmed' if control=='wire' else 'bulk-control-healthy'
       while expected not in log.read_text() and time.monotonic()<end:time.sleep(.02)
       text=log.read_text();assert expected in text,text
       assert 'recipe=1' in text and 'recipe=3' in text,text

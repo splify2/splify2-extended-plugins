@@ -95,8 +95,8 @@ static void picker(void) {
     assert(dpi_pick_begin(&p,&t,false,100,700,recipes,2,unused)==0);
     assert(!dpi_pick_confirm(&p,&t,recipes[0].id,&r,700)); /* hello alone not confirmed */
     r.unique_bytes=65536;assert(!dpi_pick_confirm(&p,&t,recipes[0].id,&r,700));
-    r.body_complete=true;r.unique_bytes=65535;assert(!dpi_pick_confirm(&p,&t,recipes[0].id,&r,700));
-    r.unique_bytes=65536;r.certificate_ok=false;assert(!dpi_pick_confirm(&p,&t,recipes[0].id,&r,700));
+    r.status=404;r.body_complete=true;r.unique_bytes=17; /* no minimum length for a complete response */
+    r.certificate_ok=false;assert(!dpi_pick_confirm(&p,&t,recipes[0].id,&r,700));
     r.certificate_ok=true;r.modification_applied=false;assert(!dpi_pick_confirm(&p,&t,recipes[0].id,&r,700));
     r.modification_applied=true;assert(dpi_pick_confirm(&p,&t,recipes[0].id,&r,700));
     assert(dpi_pick_cached(&p,&t,1000)->confirmed);
@@ -345,7 +345,7 @@ static void groups(void){
 }
 static void family_glue(void){
     static struct dpi_picker p;dpi_picker_init(&p);
-    struct dpi_probe_result proof={.modification_applied=true,.exchange_ok=true,.certificate_ok=true,.body_complete=true,.unique_bytes=DPI_CONFIRM_BYTES};
+    struct dpi_probe_result proof={.status=200,.modification_applied=true,.exchange_ok=true,.certificate_ok=true,.body_complete=true,.unique_bytes=DPI_MEDIA_BODY_BYTES};
     struct dpi_recipe r;assert(!dpi_recipe_parse("fake:md5,split",&r));
     struct dpi_target t=target(1);
     /* Группа сервисов: четыре имени разных доменов группы дают обход любому имени группы, в том числе из чужой сети. */
@@ -444,7 +444,7 @@ struct fold_check { struct dpi_picker *p;uint64_t now;bool expect; };
 static void fold_each(void *ctx,const struct dpi_cache_entry *c) {struct fold_check *k=ctx;assert(dpi_pick_folded(k->p,c,k->now)==k->expect);}
 static void family_priors(void){
     static struct dpi_picker p;dpi_picker_init(&p);
-    struct dpi_probe_result proof={.modification_applied=true,.exchange_ok=true,.certificate_ok=true,.body_complete=true,.unique_bytes=DPI_CONFIRM_BYTES};
+    struct dpi_probe_result proof={.status=200,.modification_applied=true,.exchange_ok=true,.certificate_ok=true,.body_complete=true,.unique_bytes=DPI_MEDIA_BODY_BYTES};
     struct dpi_recipe r;assert(!dpi_recipe_parse("fake:md5,split",&r));
     struct dpi_target t=target(1);
     for(unsigned i=0;i<4;++i){t.address[3]=(uint8_t)(i+1);snprintf(t.host,sizeof(t.host),"r%u.googlevideo.com",i);
@@ -592,7 +592,7 @@ static void family_pollution(void){
     struct dpi_target t=target(1);
     for(unsigned i=0;i<32;++i){snprintf(t.host,sizeof(t.host),"service.site%u.net",i);
         struct dpi_cache_entry c={.used=true,.target=t,.winner=r,.expires_ms=100000};dpi_pick_restore(&p,&c);}
-    struct dpi_probe_result proof={.modification_applied=true,.exchange_ok=true,.certificate_ok=true,.body_complete=true,.unique_bytes=DPI_CONFIRM_BYTES};
+    struct dpi_probe_result proof={.status=200,.modification_applied=true,.exchange_ok=true,.certificate_ok=true,.body_complete=true,.unique_bytes=DPI_MEDIA_BODY_BYTES};
     for(unsigned i=0;i<1000;++i){snprintf(t.host,sizeof(t.host),"r%u.googlevideo.com",i);
         t.address[2]=(uint8_t)(i>>8);t.address[3]=(uint8_t)i;
         struct dpi_cache_entry c={.used=true,.target=t,.winner=r,.expires_ms=100000};dpi_pick_restore(&p,&c);

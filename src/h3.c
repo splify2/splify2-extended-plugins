@@ -216,8 +216,9 @@ static int frame_end(struct dpi_h3 *h) {
             h->status = status;
             if (status >= 200) {
                 h->final_headers = true;
-                h->content_length = length;
-                h->length_known = known;
+                if(status==204&&known)return -1;
+                h->content_length = status==304?0:length;
+                h->length_known = known||status==204||status==304;
             }
         }
     }

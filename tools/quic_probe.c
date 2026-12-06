@@ -27,7 +27,7 @@ static void event(void *ctx, const struct dpi_leg *leg, const struct dpi_probe_r
     fflush(stdout);
     if (final) {
         state->done = true;
-        state->success = r->tls_exchange_ok;
+        state->success = r->exchange_ok || (r->handshake_only && !r->failure);
     }
 }
 int main(int argc, char **argv) {

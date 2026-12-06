@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "probe.h"
+#include "detector.h"
 #include <inttypes.h>
 #include <arpa/inet.h>
 #include <errno.h>
@@ -134,7 +135,8 @@ int dpi_probe_start(struct dpi_probes *ps,const struct dpi_leg *leg,const char *
 #endif
     }else if(SSL_set_fd(p->tls,p->fd)!=1)goto fail;
     if(SSL_set_tlsext_host_name(p->tls,leg->target.host)!=1||SSL_set1_host(p->tls,leg->target.host)!=1)goto fail;
-    const char *path=dpi_probe_path(ps,&leg->target);
+    const char *path=leg->volume?resource_path(ps,&leg->target):dpi_probe_path(ps,&leg->target);
+    if(leg->volume&&(!path||leg->target.proto!=6))goto fail;
     if(path&&leg->target.proto==17){
         p->request_length=dpi_h3_request(leg->target.host,leg->target.port,path,(uint8_t *)p->request,sizeof(p->request));
         if(!p->request_length)goto fail;
@@ -160,13 +162,22 @@ static void complete(struct dpi_probes *ps,unsigned index,uint64_t now,dpi_probe
 #endif
     bool tls_ok=p->tls&&p->certificate_verified;
     bool http_ok=success&&tls_ok&&p->headers_done;
+    bool volume_response=p->leg.volume&&tls_ok&&p->headers_done&&
+        (p->status==200||p->status==206);
+    bool volume_ok=volume_response&&success&&p->body_bytes>DPI_TCP_1620_MAX;
+    bool volume_stalled=volume_response&&!success&&p->failure==DPI_PROBE_FAILURE_TIMEOUT&&
+        p->body_bytes>=DPI_TCP_1620_MIN&&p->body_bytes<=DPI_TCP_1620_MAX&&
+        (p->length_known?p->content_length>DPI_TCP_1620_MAX:
+         p->chunked&&p->chunk_left>DPI_TCP_1620_MAX-p->body_bytes)&&
+        now>=p->last_body_ms&&now-p->last_body_ms>=DPI_TCP_1620_IDLE_MS;
     enum dpi_probe_failure failure=success?DPI_PROBE_FAILURE_NONE:
         (p->failure?p->failure:DPI_PROBE_FAILURE_TRANSPORT);
     struct dpi_probe_result r={.handshake_only=tls_ok&&!p->status&&failure!=DPI_PROBE_FAILURE_APPLICATION,
         .status=p->status,.failure=failure,.modification_applied=p->modification_applied,
         .exchange_ok=http_ok||(success&&p->reply_correlated),.tls_exchange_ok=tls_ok,
         .certificate_ok=p->certificate_verified,.reply_correlated=p->reply_correlated,
-        .body_complete=http_ok||(success&&p->reply_correlated),.handshake_ms=p->handshake_ms,.unique_bytes=p->body_bytes};
+        .body_complete=(http_ok&&!volume_ok)||(success&&p->reply_correlated),
+        .volume_ok=volume_ok,.volume_stalled=volume_stalled,.handshake_ms=p->handshake_ms,.unique_bytes=p->body_bytes};
     struct dpi_leg leg=p->leg;dpi_probe_cancel(ps,index);if(fn)fn(ctx,&leg,&r,true,now);
 }
 static bool ssl_retry(struct dpi_probe *p,int ret) {
@@ -384,6 +395,10 @@ void dpi_probe_step(struct dpi_probes *ps,unsigned i,short revents,uint64_t now,
             if(p->headers_done&&off<(size_t)r&&dpi_probe_body(p,buffer+off,(size_t)r-off)){
                 p->failure=DPI_PROBE_FAILURE_APPLICATION;complete(ps,i,now,fn,ctx,false);return;}
             if(p->body_bytes>before_body)p->last_body_ms=now;
+            if(p->leg.volume&&p->body_bytes>DPI_TCP_1620_MAX){
+                /* Proof is a verified body crossing the cutoff, not EOF. Keep
+                 * the GET bounded even if the origin ignores the Range. */
+                complete(ps,i,now,fn,ctx,true);return;}
             if(p->headers_done&&p->body_bytes&&!p->progress_reported){
                 p->progress_reported=true;
                 struct dpi_probe_result progress={.progress_only=true,.modification_applied=p->modification_applied,

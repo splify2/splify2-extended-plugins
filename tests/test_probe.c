@@ -1,4 +1,5 @@
 #include "probe.h"
+#include "detector.h"
 #include <assert.h>
 #include <stdio.h>
 #include <string.h>
@@ -60,6 +61,50 @@ static void tls_cases(void){
         assert(r->certificate_ok==(i!=1)&&r->tls_exchange_ok==(i!=1));
         assert(r->handshake_only==(i==0||(response&&!*response)));
         if(response)assert(sent);
+        SSL_free(peer);
+    }
+    static const struct {
+        unsigned status, length, sent, deadline;
+        bool closes, volume_ok, volume_stalled;
+    } volume[]={
+        {200,65536,18432,4200,false,false,true},
+        {200,65536,18432,1500,false,false,false}, /* still within idle budget */
+        {200,65536,18432,4200,true,false,false}, /* clean close, not silence */
+        {200,18432,18432,4200,false,false,false}, /* short but complete */
+        {206,65536,24*1024,4200,false,false,true}, /* exact upper edge is not proof */
+        {206,65536,24*1024+1,4200,false,true,false}, /* no EOF needed */
+        {404,65536,25*1024,4200,false,false,false}
+    };
+    for(unsigned i=0;i<sizeof(volume)/sizeof(*volume);++i){
+        struct dpi_probes ps={0};struct dpi_probe *p=&ps.legs[0];struct observed o={0};
+        p->fd=-1;p->stage=DPI_PROBE_TLS;p->leg.target.proto=6;p->leg.volume=true;
+        p->leg.deadline_ms=volume[i].deadline;
+        p->tls=SSL_new(client);SSL *peer=SSL_new(server);BIO *a=NULL,*b=NULL;
+        assert(peer&&p->tls&&BIO_new_bio_pair(&a,65536,&b,65536)==1);
+        SSL_set_bio(p->tls,a,a);SSL_set_bio(peer,b,b);SSL_set_accept_state(peer);
+        assert(SSL_set1_host(p->tls,"rr.googlevideo.com"));
+        strcpy(p->request,"GET /large HTTP/1.1\r\nRange: bytes=0-65535\r\n\r\n");p->request_length=strlen(p->request);
+        bool sent=false;
+        for(unsigned tick=1;tick<=40&&!o.done;++tick){
+            dpi_probe_step(&ps,0,POLLIN|POLLOUT,tick,observe,&o);
+            if(o.done)break;
+            if(!SSL_is_init_finished(peer))(void)SSL_accept(peer);
+            else if(!sent){char buf[256];int n=SSL_read(peer,buf,sizeof(buf));
+                if(n>0){
+                    assert((size_t)n==p->request_length&&!memcmp(buf,p->request,(size_t)n));
+                    n=snprintf(buf,sizeof(buf),"HTTP/1.1 %u Test\r\nContent-Length: %u\r\n\r\n",volume[i].status,volume[i].length);
+                    assert(n>0&&SSL_write(peer,buf,n)==n);
+                    char body[25*1024];memset(body,'x',sizeof(body));
+                    assert(SSL_write(peer,body,(int)volume[i].sent)==(int)volume[i].sent);
+                    if(volume[i].closes)(void)SSL_shutdown(peer);
+                    sent=true;
+                }
+            }
+        }
+        if(!o.done)dpi_probe_step(&ps,0,0,volume[i].deadline,observe,&o);
+        assert(sent&&o.done&&o.result.certificate_ok&&o.result.unique_bytes==volume[i].sent);
+        assert(o.result.volume_ok==volume[i].volume_ok&&o.result.volume_stalled==volume[i].volume_stalled);
+        if(o.result.volume_ok)assert(!o.result.body_complete&&o.result.exchange_ok);
         SSL_free(peer);
     }
     X509_free(cert);EVP_PKEY_free(key);EVP_PKEY_CTX_free(gen);SSL_CTX_free(client);SSL_CTX_free(server);

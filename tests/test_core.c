@@ -15,6 +15,51 @@ static void handshake(struct dpi_flow *f) {
     p = tcp(PKT_F_SYN|PKT_F_ACK, 1, 0, PL_NONE); dpi_observe(f, &p, true, 120);
     p = tcp(PKT_F_ACK, 2, 100, PL_TLS_CH); dpi_observe(f, &p, false, 130);
 }
+static void volume_detector(void) {
+    struct dpi_detector_config config=cfg;config.tcp_1620=true;
+    for(unsigned reply=0;reply<2;++reply){
+        struct dpi_flow f;dpi_flow_init(&f,100);f.tcp_1620=f.client_tls=true;
+        /* Deliberately cross TCP's 32-bit sequence wrap. */
+        uint32_t base=UINT32_MAX-9000,other=101,cut=18*1024;
+        struct pkt p=tcp(PKT_F_SYN,reply?other-1:base-1,0,PL_NONE);dpi_observe(&f,&p,false,100);
+        p=tcp(PKT_F_SYN|PKT_F_ACK,reply?base-1:other-1,0,PL_NONE);dpi_observe(&f,&p,true,110);
+        p=tcp(PKT_F_ACK,base,cut,PL_TLS_DATA);p.ack=other;dpi_observe(&f,&p,reply,120);
+        struct pkt ack=tcp(PKT_F_ACK,other,0,PL_NONE);ack.ack=base+cut;
+        dpi_observe(&f,&ack,!reply,130);
+        struct dpi_flow idle=f;
+        dpi_observe(&idle,&ack,!reply,2000);
+        assert(dpi_detect(&idle,&config,2500)==DPI_NONE); /* normal keep-alive */
+        if(reply){
+            struct dpi_detector_config active=config;active.tcp_1620_check=true;
+            idle.demand=true;idle.last_payload=1300;
+            assert(dpi_detect(&idle,&active,2500)==DPI_TCP_1620_CHECK); /* an internal control hint, not a finding */
+            assert(dpi_detect(&idle,&active,2600)==DPI_NONE);
+        }
+        p.seq=base+cut;p.pl_len=1000;
+        dpi_observe(&f,&p,reply,140);dpi_observe(&f,&p,reply,400);
+        struct dpi_flow single=f;
+        assert(dpi_detect(&single,&config,2500)==DPI_NONE);
+        dpi_observe(&f,&p,reply,900);
+        assert(dpi_detect(&f,&config,2139)==DPI_NONE);
+        struct dpi_flow guard=f;
+        ack.win=0;dpi_observe(&guard,&ack,!reply,2100);
+        assert(dpi_detect(&guard,&config,2140)==DPI_NONE);
+        ack.win=4096;
+        for(unsigned direction=0;direction<2;++direction){
+            for(unsigned flag=PKT_F_FIN;flag<=PKT_F_RST;flag<<=2){
+                guard=f;p.tcp_flags=(uint8_t)(flag|PKT_F_ACK);p.pl_len=0;
+                dpi_observe(&guard,&p,direction,2100);
+                assert(dpi_detect(&guard,&config,2140)==DPI_NONE);
+            }
+        }
+        guard=f;guard.original_gap=true;assert(dpi_detect(&guard,&config,2140)==DPI_NONE);
+        guard=f;guard.observation_gap=true;assert(dpi_detect(&guard,&config,2140)==DPI_NONE);
+        guard=f;ack.ack=base+cut+1000;dpi_observe(&guard,&ack,!reply,2100);
+        assert(dpi_detect(&guard,&config,2140)==DPI_NONE); /* transfer resumed */
+        assert(dpi_detect(&f,&config,2140)==(reply?DPI_TCP_1620:DPI_TCP_1620_UPLOAD));
+        assert(dpi_detect(&f,&config,3000)==DPI_NONE);
+    }
+}
 static void detectors(void) {
     struct dpi_flow f; handshake(&f);
     struct pkt p = tcp(PKT_F_ACK, 2, 0, PL_NONE); dpi_observe(&f, &p, true, 150);
@@ -660,4 +705,4 @@ static void discovery_class(void){
     for(unsigned i=0;i<3;++i){++t.port;dpi_pick_discovery_learn(&p,&t,&changed,112+i);}
     const struct dpi_recipe *next=dpi_pick_discovery_prior(&p,&t,116);assert(next&&next->id==changed.id);
 }
-int main(void){prediction();lru_limits();subnet_merge();family_glue();groups();tls_family();family_pollution();discovery_class();exact_outcomes();retained_trial();family_priors();cache_eviction();table_growth();composer();detectors();picker();packet_parser();backend();puts("core tests passed");return 0;}
+int main(void){prediction();lru_limits();subnet_merge();family_glue();groups();tls_family();family_pollution();discovery_class();exact_outcomes();retained_trial();family_priors();cache_eviction();table_growth();composer();detectors();volume_detector();picker();packet_parser();backend();puts("core tests passed");return 0;}

@@ -20,6 +20,112 @@ import time
 ROOT = Path(__file__).resolve().parents[1]
 
 
+def volume_cutoff(binary, tmp, tls, cert):
+    """Deliver 18 KiB, then blackhole the tail (including retransmissions)."""
+    rules = '''table inet dpi_volume {
+ set blocked_ports { type inet_service; flags timeout; timeout 30s; }
+ chain queues { type filter hook output priority -150; policy accept;
+  meta mark & 0x40000000 != 0 return
+  tcp dport 8446 meta mark & 0x01000000 != 0 ct mark set ct mark | 0x01000000
+  tcp dport 8446 ct original packets 1-12 queue flags bypass to 321
+  tcp sport 8446 ct reply packets 1-8 queue flags bypass to 321
+  tcp dport 8446 ct original packets 13-65 ct mark & 0x01000000 == 0 queue flags bypass to 322
+  tcp sport 8446 ct reply packets 9-65 ct mark & 0x01000000 == 0 queue flags bypass to 322
+ }
+ chain cut { type filter hook output priority 0; policy accept;
+  tcp sport 8446 tcp dport @blocked_ports counter drop
+ }
+}'''
+    prefix = 18 * 1024
+    status = {'mode': 'idle'}
+
+    class Peer(socketserver.BaseRequestHandler):
+        def handle(self):
+            mode = status['mode']
+            try:
+                self.request.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                self.request.settimeout(8)
+                with tls.wrap_socket(self.request, server_side=True) as stream:
+                    request = b''
+                    while b'\r\n\r\n' not in request:
+                        chunk = stream.recv(4096)
+                        if not chunk:
+                            return
+                        request += chunk
+                    is_probe = request.startswith(b'GET /proof ')
+                    length = 65536 if mode == 'cut' else prefix
+                    stream.sendall(f'HTTP/1.1 200 OK\r\nContent-Length: {length}\r\n\r\n'.encode())
+                    for _ in range(12):
+                        stream.sendall(b'x' * (prefix // 12))
+                        time.sleep(.007)
+                    if mode == 'cut':
+                        time.sleep(.1)  # let the client ACK the complete prefix
+                        subprocess.run(['nft','add','element','inet','dpi_volume','blocked_ports',
+                                        '{',str(self.client_address[1]),'}'],check=True,capture_output=True)
+                        stream.sendall(b'x' * 1460)  # TCP retransmits this segment on its own
+                    time.sleep(7 if not is_probe else 5)
+            except OSError:
+                pass
+
+    class Server(socketserver.ThreadingMixIn, socketserver.TCPServer):
+        daemon_threads = True
+        allow_reuse_address = True
+
+    log = tmp/'volume.log'
+    subprocess.run(['nft','-f','-'],input=rules,text=True,check=True)
+    with Server(('127.0.0.1',8446),Peer) as server, log.open('w') as output:
+        threading.Thread(target=server.serve_forever,daemon=True).start()
+        proc = subprocess.Popen([str(binary),'--queue','321','--watch-queue','322','--skip-mark','0x40000000',
+                                 '--probe-mark','0x01000000','--interface','lo','--ca',str(cert),'--learn',
+                                 '--watch-active','--probe-resource','https://dpi.test:8446/proof'],
+                                stdout=output,stderr=subprocess.STDOUT)
+        try:
+            end = time.monotonic() + 3
+            while 'event=ready ' not in log.read_text():
+                assert time.monotonic() < end and proc.poll() is None,log.read_text()
+                time.sleep(.02)
+            context = ssl.create_default_context(cafile=str(cert))
+
+            def client():
+                raw = socket.create_connection(('127.0.0.1',8446),timeout=7)
+                stream = context.wrap_socket(raw,server_hostname='dpi.test')
+                stream.sendall(b'GET / HTTP/1.1\r\nHost: dpi.test\r\n\r\n')
+                data = b''
+                while len(data.partition(b'\r\n\r\n')[2]) < prefix:
+                    chunk = stream.recv(4096)
+                    assert chunk, data
+                    data += chunk
+                assert data.partition(b'\r\n\r\n')[2] == b'x'*prefix
+                return stream
+
+            # First exercise the real loss, so a preceding inconclusive
+            # control cannot put this exact target on cooldown.
+            status['mode']='cut'
+            with client():
+                end = time.monotonic()+14
+                while 'event=tcp-1620-no-bypass ' not in log.read_text():
+                    assert time.monotonic()<end and proc.poll() is None,log.read_text()
+                    time.sleep(.02)
+            text = log.read_text()
+            detected = [s for s in text.splitlines() if s.startswith('event=tcp-1620 ')]
+            assert len(detected)==1 and 'direction=download' in detected[0],text
+            seen = int(detected[0].split('bytes=')[1].split()[0])
+            assert prefix <= seen <= 24*1024,text
+            assert 'event=direct-failed ' in text and 'status=200 bytes=18432' in text,text
+            assert 'event=tcp-1620-confirmed ' not in text and 'event=client-reset ' not in text,text
+            status['mode']='idle'
+            with client():
+                time.sleep(2.5)
+            assert log.read_text().count('event=tcp-1620 ')==1,log.read_text()
+        finally:
+            if proc.poll() is None:
+                proc.send_signal(signal.SIGTERM)
+                proc.wait(timeout=3)
+            server.shutdown()
+    subprocess.run(['nft','delete','table','inet','dpi_volume'],check=True)
+    return {'prefix_body_bytes':prefix,'acked_tcp_bytes':seen,'no_bypass':True}
+
+
 def inside(binary):
     subprocess.run(['ip','link','set','lo','up'],check=True)
     # Namespace-local conntrack accounting, not a host setting.
@@ -32,6 +138,7 @@ def inside(binary):
                         '-keyout',str(key),'-out',str(cert)],check=True,capture_output=True)
         mode={"bytes":65536,"advertised":65536,"stall":0,"chunked":False,"padding":0,"status":200}
         tls=ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER);tls.load_cert_chain(cert,key)
+        volume_result=volume_cutoff(binary,tmp,tls,cert)
         class Handler(socketserver.BaseRequestHandler):
             def handle(self):
                 try:
@@ -423,7 +530,7 @@ add rule inet dpi_test adaptive_dpi ip daddr 127.0.0.1 tcp dport 8443 tcp flags 
                                   'certificate_failure_rejected':True,'ipv6_native':True,'short_body_not_confirmed':True,
                                   'partial_body_rejected':True,'chunked_body_confirmed':True,'client_reset_on_winner':True,
                                   'fragmented_hello_deferred':True,'cached_explicit_recipe_retested':True,'corrupt_checkpoint_relearns':True,'real_client_timestamp_capability_filtered':True,'adaptive_rejection_axis':True,'tls_family_first_flow_after_restart':True,'tls_only_not_body_proof':True,'native_modifications':mods,
-                                  'measurements':measurements,'logs':logs},indent=2))
+                                  'tcp_1620':volume_result,'measurements':measurements,'logs':logs},indent=2))
             finally:
                 stop_daemon();server.shutdown();server6.shutdown()
 

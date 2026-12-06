@@ -281,7 +281,7 @@ static bool entry_read(struct cursor *cur,const struct layout *l,uint32_t epoch,
     }
     if(l->evidence){
         struct dpi_evidence *e=&c->evidence;
-        if(!integer(cur,DPI_R_CONTROL_UNAVAILABLE,&n))return false;
+        if(!integer(cur,DPI_R_TCP_1620_CONFIRMED,&n))return false;
         e->reason=(enum dpi_reason)n;
         if(!integer(cur,UINT32_MAX,&n))return false;
         e->recipe=(uint32_t)n;

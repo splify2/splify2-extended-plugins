@@ -34,7 +34,8 @@ def inside(binary):
        else:stream.sendall(header+body)
        if mode['control']=='wire' and not working:time.sleep(1.5)
        return
-      count=65536 if working or not mode['partial'] else 20800
+      # Exercise the legacy bulk watcher outside the stricter TCP 16–20 band.
+      count=65536 if working or not mode['partial'] else 27*1024
       stream.sendall(b'HTTP/1.1 200 OK\r\nContent-Length: 65536\r\n\r\n')
       for off in range(0,count,1300):
        stream.sendall(b'x'*min(1300,count-off));time.sleep(.005)
@@ -74,7 +75,7 @@ def inside(binary):
          if not chunk:break
          received+=chunk
       body=received.split(b'\r\n\r\n',1)[1]
-      assert len(body)==(20800 if partial else 65536)
+      assert len(body)==(27*1024 if partial else 65536)
       text=log.read_text()
       if control:assert 'bulk-control-healthy' in text,text
       else:assert ('event=bulk-stall-suspected' in text)==partial,text

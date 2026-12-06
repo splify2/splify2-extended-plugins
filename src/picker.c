@@ -298,7 +298,7 @@ const struct dpi_recipe *dpi_pick_family_trial(struct dpi_picker *p,const struct
     unsigned lane=t->family==6?1:0;
     if(p->family_trial_ms[lane]&&now<after(p->family_trial_ms[lane],100))return NULL;
     struct dpi_cache_entry *c=find(p,t);
-    if(c&&(c->winner.id||c->cooldown_ms>now||c->rechecking))return NULL;
+    if(c&&(c->winner.id||dpi_pick_cooling(p,t,now)||c->rechecking))return NULL;
     uint64_t signature=dpi_recipe_signature(prior);
     if(c)for(unsigned i=0;i<DPI_OUTCOMES;++i)if(c->history.outcomes[i].signature==signature&&
         c->history.outcomes[i].trials>c->history.outcomes[i].successes)return NULL;
@@ -565,10 +565,13 @@ int dpi_pick_confirm(struct dpi_picker *p, const struct dpi_target *t,
                      uint32_t recipe_id, const struct dpi_probe_result *r, uint64_t now) {
     const struct dpi_cache_entry *found = dpi_pick_cached(p, t, now);
     if (!found || r->progress_only || t->variant>=3 || found->winner.id != recipe_id ||
-        !r->modification_applied || !dpi_probe_http_complete(r)) return 0;
+        !r->modification_applied || !(r->volume_ok||dpi_probe_http_complete(r))) return 0;
     struct dpi_cache_entry *c = entry(p, t);
     c->confirmed = true; c->trial_started_ms=0; c->expires_ms = after(now, 1800000);
     c->learned_until_ms=after(now,DPI_LEARNED_MS);
+    /* A large transfer is proven on this exact path; don't generalize a
+     * provider's volume cutoff to a subnet or a family of names. */
+    if(r->volume_ok)return 1;
     /* Собственное подтверждение имени снимает отказ от семейства, если рецепт семьи тот же. */
     const struct dpi_family_prior *own=family_for(p,t);
     if(!own||dpi_recipe_signature(&own->winner)==dpi_recipe_signature(&c->winner))c->family_denied=false;
@@ -638,7 +641,8 @@ void dpi_pick_record(struct dpi_picker *p,const struct dpi_target *t,const struc
 }
 
 bool dpi_pick_cooling(const struct dpi_picker *p,const struct dpi_target *t,uint64_t now) {
-    const struct dpi_cache_entry *c=find(p,t);return c&&now<c->cooldown_ms;
+    const struct dpi_cache_entry *c=find(p,t);return c&&(now<c->cooldown_ms||
+        (c->evidence.reason==DPI_R_TCP_1620&&now<c->evidence.until_ms));
 }
 void dpi_pick_pause(struct dpi_picker *p,const struct dpi_target *t,uint64_t now) {
     struct dpi_cache_entry *c=entry(p,t);c->cooldown_ms=after(now,60000);c->training_rounds=0;c->rechecking=false;

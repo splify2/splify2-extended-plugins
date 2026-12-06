@@ -124,6 +124,41 @@ static void evidence_cases(struct live *l){
     bulk_stop(l);dpi_picker_reset(&l->picker);
     puts("live HTTP 301/404, handshake trial, exact QUIC key and checkpoint scheduling passed");
 }
+static void volume_cases(struct live *l){
+    const struct dpi_probe_result stall={.status=200,.unique_bytes=18*1024,
+        .failure=DPI_PROBE_FAILURE_TIMEOUT,.tls_exchange_ok=true,.certificate_ok=true,.volume_stalled=true};
+    const struct dpi_probe_result large={.status=206,.unique_bytes=25*1024,.volume_ok=true,
+        .tls_exchange_ok=true,.certificate_ok=true,.exchange_ok=true,.modification_applied=true};
+    for(unsigned i=0;i<5;++i){
+        struct dpi_target t={.host="volume.example",.family=4,.proto=6,.port=8443,.path_epoch=42,.address={192,0,2,30+i}};
+        struct dpi_leg leg=episode(l,t,2,1000);leg.volume=l->volume=true;
+        const struct dpi_leg control={.target=t,.volume=true};
+        struct dpi_probe_result direct_reply=stall;
+        if(i==3)direct_reply=(struct dpi_probe_result){.status=200,.unique_bytes=18*1024,
+            .tls_exchange_ok=true,.certificate_ok=true,.exchange_ok=true,.body_complete=true};
+        if(i==4)direct_reply=large;
+        probe_event(l,&control,&direct_reply,true,1001);
+        assert(l->job==(i<3)&&!l->baseline);
+        struct dpi_probe_result candidate=large;
+        if(i==1)candidate.modification_applied=false;
+        if(i==2){candidate.volume_ok=false;candidate.unique_bytes=24*1024;candidate.body_complete=true;}
+        probe_event(l,&leg,&candidate,true,1002);round_start(l,1003);
+        const struct dpi_cache_entry *c=dpi_pick_slot(&l->picker,&t);
+        assert(c->confirmed==(i==0)&&!l->job);
+        if(!i){assert(c->evidence.reason==DPI_R_TCP_1620_CONFIRMED&&!dpi_pick_family_count(&l->picker));}
+        else if(i<3){
+            assert(c->evidence.reason==DPI_R_TCP_1620&&c->evidence.bytes==18*1024&&!c->winner.id);
+            assert(dpi_pick_cooling(&l->picker,&t,1004+60000));
+        }else assert(c->evidence.reason==(i==3?DPI_R_TCP_1620_UNVERIFIED:DPI_R_DIRECT_BODY));
+    }
+    char path[]="/tmp/recheck-volume-XXXXXX";int fd=mkstemp(path);assert(fd>=0);close(fd);
+    assert(!dpi_state_save(path,&l->picker,1020,1000000));
+    struct dpi_picker loaded;dpi_picker_init(&loaded);assert(dpi_state_load(path,&loaded,42,1020,1000000)==5);
+    struct dpi_target t={.host="volume.example",.family=4,.proto=6,.port=8443,.path_epoch=42,.address={192,0,2,31}};
+    assert(dpi_pick_cooling(&loaded,&t,70000));
+    dpi_picker_free(&loaded);unlink(path);dpi_picker_reset(&l->picker);
+    puts("TCP 16–20 proof threshold, no-bypass and persisted cooldown passed");
+}
 int main(void) {
     static struct live l;
     int pair[2];assert(!socketpair(AF_UNIX,SOCK_STREAM,0,pair));
@@ -132,6 +167,7 @@ int main(void) {
     for(unsigned i=0;i<DPI_MAX_LEGS;++i)l.probes.legs[i].fd=-1;
     dpi_monitor_init(&l.monitor,42);dpi_picker_init(&l.picker);
     evidence_cases(&l);
+    volume_cases(&l);
     struct dpi_cache_entry entry={.used=true,.target={.host="unit.example",.family=4,.proto=6,.path_epoch=42},.winner={.id=1},.expires_ms=1000};
     dpi_pick_restore(&l.picker,&entry);l.job=true;l.state_dirty=true;
     l.queue.received=4000000000ULL;l.queue.verdicts=4000000000ULL;l.watch.received=123;l.watch.verdicts=123;l.probes_started=5;

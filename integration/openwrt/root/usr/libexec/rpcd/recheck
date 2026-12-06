@@ -69,7 +69,7 @@ status)
     _st="$(rc_state_path)"
     if [ -s "$_st" ]; then json_add_string state "$(head -c 262144 "$_st")"; else json_add_string state ""; fi
     json_add_string events "$(logread -e steer-dpi-live 2>/dev/null |
-        sed -n 's/^[A-Za-z]* [A-Za-z]* *[0-9]* \([0-9:]*\) .*: \(event=[a-z-]* .*host=[^ ]* ip=[^ ]* port=[0-9]*\).*/\1 \2/p' | tail -80)"
+        sed -n 's/^[A-Za-z]* [A-Za-z]* *[0-9]* \([0-9:]*\) .*: \(event=[a-z0-9-]* .*host=[^ ]* ip=[^ ]* port=[0-9][0-9]*.*\)$/\1 \2/p' | tail -80)"
     json_dump
     ;;
 

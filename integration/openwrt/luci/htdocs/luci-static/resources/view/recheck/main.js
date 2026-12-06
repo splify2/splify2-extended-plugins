@@ -16,7 +16,18 @@ var EVENTS = {
 	'probe-start': ['подбор обхода', 'wait'],
 	'switch-provisional': ['обход найден', 'ok'],
 	'switch-confirmed': ['обход подтверждён', 'ok'],
+	'tcp-1620': ['TCP 16–20: подозрение на блокировку по объёму', 'wait'],
+	'tcp-1620-unverified': ['TCP 16–20: контроль не воспроизвёл блокировку', 'wait'],
+	'tcp-1620-confirmed': ['TCP 16–20: обход подтверждён загрузкой', 'ok'],
+	'tcp-1620-no-bypass': ['Блок по объёму, ReCheck не помогает', 'bad'],
 	'no-bypass': ['обход не найден', 'bad']
+};
+
+/* Numeric DPI9 evidence reasons (src/picker.h). */
+var TCP_1620 = {
+	13: 'Блок по объёму, ReCheck не помогает',
+	14: 'TCP 16–20: подозрение не подтверждено',
+	15: 'TCP 16–20: обход подтверждён загрузкой'
 };
 
 function transportOf(proto, variant) {
@@ -26,7 +37,7 @@ function transportOf(proto, variant) {
 	return 'QUIC';
 }
 
-/* Файл памяти движка (DPI7 и DPI8, src/state.c). Строка сайта у DPI8 начинается с E, дальше те же поля:
+/* Файл памяти движка (DPI7–9, src/state.c). Начиная с DPI8 строка сайта начинается с E:
  * expiry confirmed family proto port epoch variant ip host recipe [succ trials]x9 learned … */
 function recipe(f, at) {
 	var count = Number(f[at + 1]), mods = [], i, name;
@@ -42,9 +53,9 @@ function recipe(f, at) {
 
 function parseMemory(text) {
 	var out = { saved: 0, sites: [] }, lines = (text || '').split('\n');
-	var head = /^DPI[78] (\d+)$/.exec((lines[0] || '').trim());
+	var head = /^DPI([789]) (\d+)$/.exec((lines[0] || '').trim());
 	if (!head) return out;
-	out.saved = Number(head[1]);
+	out.saved = Number(head[2]);
 	lines.slice(1).forEach(function(line) {
 		var f = line.trim().split(/\s+/);
 		if (f.length < 2 || f[0] === 'F' || f[0] === 'P') return;
@@ -53,10 +64,13 @@ function parseMemory(text) {
 		if (!r) return;
 		var learned = Number(f[r.next + MODS.length * 2]);
 		if (isNaN(learned)) return;
+		var reason = head[1] === '9' && Number(f[f.length - 1]) > Date.now() ? Number(f[f.length - 5]) : 0;
 		out.sites.push({
 			host: f[8] === '-' ? '' : f[8], ip: f[7], port: Number(f[4]) || 0,
 			transport: transportOf(Number(f[3]), Number(f[6])),
-			confirmed: f[1] === '1', mods: r.mods, until: Math.max(learned, Number(f[0]) || 0)
+			confirmed: f[1] === '1', mods: r.mods, until: Math.max(learned, Number(f[0]) || 0,
+				TCP_1620[reason] ? Number(f[f.length - 1]) : 0),
+			reason: TCP_1620[reason] ? 'tcp_1620' : '', status: TCP_1620[reason] || ''
 		});
 	});
 	return out;
@@ -65,9 +79,10 @@ function parseMemory(text) {
 function groupSites(sites) {
 	var by = {}, list = [];
 	sites.forEach(function(s) {
-		var key = (s.host || s.ip) + '|' + s.transport, row = by[key];
+		var key = (s.host || s.ip) + '|' + s.transport + (s.reason ? '|' + s.ip + '|' + s.port : ''), row = by[key];
 		if (!row) {
-			row = by[key] = { host: s.host, transport: s.transport, ips: [], confirmed: false, mods: [], until: 0 };
+			row = by[key] = { host: s.host, transport: s.transport, ips: [], port: s.port, reason: s.reason,
+				status: s.status, confirmed: false, mods: [], until: 0 };
 			list.push(row);
 		}
 		if (row.ips.indexOf(s.ip) < 0) row.ips.push(s.ip);
@@ -171,8 +186,9 @@ return view.extend({
 				E('td', { 'class': 'td' }, s.host || s.ips[0]),
 				E('td', { 'class': 'td' }, s.transport),
 				E('td', { 'class': 'td' }, s.mods.length ? s.mods.join(', ') : 'без обхода'),
-				E('td', { 'class': 'td' }, s.mods.length ? (s.confirmed ? 'подтверждён' : 'пробно') : ''),
-				E('td', { 'class': 'td' }, s.ips.length > 1 ? s.ips.length + ' адресов' : s.ips[0]),
+				E('td', { 'class': 'td', 'data-reason': s.reason }, s.status || (s.mods.length ? (s.confirmed ? 'подтверждён' : 'пробно') : '')),
+				E('td', { 'class': 'td' }, s.ips.length > 1 ? s.ips.length + ' адресов' :
+					s.reason ? s.ips[0] + ' · порт ' + s.port : s.ips[0]),
 				E('td', { 'class': 'td' }, date(s.until / 1000))
 			]);
 		});

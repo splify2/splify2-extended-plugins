@@ -22,7 +22,7 @@
 #define DPI_FAMILY_MEMBERS 4
 #define DPI_TLS_FAMILY_VARIANT 5u
 #define DPI_TLS_FAMILY_MS UINT64_C(3600000)
-#define DPI_CONFIRM_BYTES 65536u
+#define DPI_MEDIA_BODY_BYTES 65536u /* supplemental media evidence, not a selection gate */
 #define DPI_PROVISIONAL_MS 300000u
 #define DPI_LEARNED_MS UINT64_C(604800000) /* seven days of confirmed experience */
 #define DPI_TLS_LEARNED_MS UINT64_C(86400000)
@@ -37,6 +37,7 @@ struct dpi_target {
 enum dpi_reason { DPI_R_NONE, DPI_R_HANDSHAKE_ONLY, DPI_R_UNSUITABLE, DPI_R_HTTP_STATUS,
     DPI_R_SHORT_BODY, DPI_R_UNMODIFIED, DPI_R_CERTIFICATE, DPI_R_TIMEOUT, DPI_R_TRANSPORT,
     DPI_R_APPLICATION, DPI_R_DIRECT_BODY, DPI_R_CONFIRMED, DPI_R_CONTROL_UNAVAILABLE };
+bool dpi_target_equal(const struct dpi_target *,const struct dpi_target *);
 struct dpi_evidence {
     enum dpi_reason reason;
     uint32_t recipe;
@@ -112,13 +113,17 @@ struct dpi_probe_result {
     enum dpi_probe_failure failure;
     bool modification_applied; /* actual packet backend ran, not a mere configured candidate */
     bool exchange_ok; /* adapter verified expected protocol/application response */
-    bool tls_exchange_ok; /* verified TLS plus a valid HTTP response; not body success */
+    bool tls_exchange_ok; /* verified TLS handshake, independent of HTTP */
     bool certificate_ok;
     bool reply_correlated; /* typed UDP transaction, never a certificate claim */
-    bool body_complete; /* valid expected response, not an HTTP error or header */
+    bool body_complete; /* message framing finished, regardless of HTTP status */
+    uint64_t handshake_ms; /* verified before the probe deadline, even if HTTP later times out */
     uint64_t unique_bytes; /* decrypted application bytes, not packet counters */
 };
-/* CA + valid HTTP response, without a body-success claim. */
+static inline bool dpi_probe_http_complete(const struct dpi_probe_result *r) {
+    return r->certificate_ok&&r->exchange_ok&&r->body_complete&&!r->failure&&r->status>=200&&r->status<=599;
+}
+/* CA + verified handshake, without a body-success claim. */
 bool dpi_pick_tls_learn(struct dpi_picker *,const struct dpi_target *,const struct dpi_recipe *,const struct dpi_probe_result *,uint64_t);
 const struct dpi_recipe *dpi_pick_family_candidate(const struct dpi_picker *,const struct dpi_target *,uint64_t);
 /* Caller checks real-client capabilities and global two-trial budget first. */

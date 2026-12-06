@@ -158,9 +158,15 @@ static void complete(struct dpi_probes *ps,unsigned index,uint64_t now,dpi_probe
         if(SSL_get_conn_close_info(p->tls,&close,sizeof(close))==1){
             printf("event=quic-close error=%" PRIu64 " frame=%" PRIu64 " flags=%u\n",close.error_code,close.frame_type,close.flags);fflush(stdout);}}
 #endif
-    struct dpi_probe_result r={.handshake_only=success&&p->certificate_verified&&!p->request_length,.status=p->status,.failure=success?DPI_PROBE_FAILURE_NONE:(p->failure?p->failure:DPI_PROBE_FAILURE_TRANSPORT),.modification_applied=p->modification_applied,.exchange_ok=success&&p->provisional&&p->application_ok,
-        .tls_exchange_ok=success&&p->provisional&&p->tls!=NULL,.certificate_ok=p->certificate_verified,.reply_correlated=p->reply_correlated,
-        .body_complete=success&&p->application_ok&&(p->body_bytes>=DPI_CONFIRM_BYTES||(p->length_known&&p->body_bytes==p->content_length)||p->chunk_done),.unique_bytes=p->body_bytes};
+    bool tls_ok=p->tls&&p->certificate_verified;
+    bool http_ok=success&&tls_ok&&p->headers_done;
+    enum dpi_probe_failure failure=success?DPI_PROBE_FAILURE_NONE:
+        (p->failure?p->failure:DPI_PROBE_FAILURE_TRANSPORT);
+    struct dpi_probe_result r={.handshake_only=tls_ok&&!p->status&&failure!=DPI_PROBE_FAILURE_APPLICATION,
+        .status=p->status,.failure=failure,.modification_applied=p->modification_applied,
+        .exchange_ok=http_ok||(success&&p->reply_correlated),.tls_exchange_ok=tls_ok,
+        .certificate_ok=p->certificate_verified,.reply_correlated=p->reply_correlated,
+        .body_complete=http_ok||(success&&p->reply_correlated),.handshake_ms=p->handshake_ms,.unique_bytes=p->body_bytes};
     struct dpi_leg leg=p->leg;dpi_probe_cancel(ps,index);if(fn)fn(ctx,&leg,&r,true,now);
 }
 static bool ssl_retry(struct dpi_probe *p,int ret) {
@@ -205,12 +211,14 @@ int dpi_probe_body(struct dpi_probe *p,const uint8_t *b,size_t n) {
 static int parse_headers(struct dpi_probe *p) {
     p->header[p->header_length]=0;
     char *end=strstr(p->header,"\r\n\r\n");if(!end)return 0;
-    unsigned status;char junk;
-    if(sscanf(p->header,"HTTP/1.%*1[01] %u%c",&status,&junk)!=2||status<200||status>599)return -1;
-    p->status=status;
-    p->application_ok=status==200||status==206;
+    if(end-p->header<12||(memcmp(p->header,"HTTP/1.1 ",9)&&memcmp(p->header,"HTTP/1.0 ",9))||
+       p->header[9]<'1'||p->header[9]>'5'||p->header[10]<'0'||p->header[10]>'9'||
+       p->header[11]<'0'||p->header[11]>'9'||(p->header[12]!=' '&&p->header[12]!='\r'))return -1;
+    unsigned status=(unsigned)(p->header[9]-'0')*100+(unsigned)(p->header[10]-'0')*10+(unsigned)(p->header[11]-'0');
+    if(status==101)return -1;
+    p->status=status>=200?status:0;
     char *line=strstr(p->header,"\r\n");if(!line)return -1;line+=2;
-    while(line<end){char *next=strstr(line,"\r\n");if(!next||next>end)return -1;
+    while(line<end){char *next=strstr(line,"\r\n");if(!next||next>end||!memchr(line,':',(size_t)(next-line)))return -1;
         if((size_t)(next-line)>=15&&!strncasecmp(line,"Content-Length:",15)){
             if(p->length_known)return -1;
             const char *q=line+15;while(q<next&&(*q==' '||*q=='\t'))++q;
@@ -228,8 +236,14 @@ static int parse_headers(struct dpi_probe *p) {
         line=next+2;
     }
     if(p->chunked&&p->length_known)return -1;
-    if(!p->application_ok){p->headers_done=true;return 1;} /* root-path error proves TLS only */
-    if(dpi_probe_body(p,(const uint8_t *)end+4,p->header_length-(size_t)(end+4-p->header)))return -1;
+    if(status<200||status==204){
+        if(p->chunked||p->length_known)return -1;
+        if(status<200){p->header_length=0;return 0;}
+        p->length_known=true; /* HTTP 204 has no message body. */
+    }else if(status==304){
+        /* Length, if present, describes the corresponding 200, not this body. */
+        p->length_known=true;p->content_length=0;p->chunked=false;
+    }
     p->headers_done=true;return 1;
 }
 #if RECHECK_QUIC_CLIENT
@@ -254,7 +268,7 @@ static void quic_step(struct dpi_probes *ps,unsigned index,uint64_t now,dpi_prob
         SSL_get0_alpn_selected(p->tls,&alpn,&alpn_length);
         if(SSL_get_verify_result(p->tls)!=X509_V_OK){p->failure=DPI_PROBE_FAILURE_CERTIFICATE;complete(ps,index,now,fn,ctx,false);return;}
         if(alpn_length!=2||memcmp(alpn,"h3",2)){p->failure=DPI_PROBE_FAILURE_APPLICATION;complete(ps,index,now,fn,ctx,false);return;}
-        p->certificate_verified=true;
+        p->certificate_verified=true;p->handshake_ms=now;
         if(!p->request_length){complete(ps,index,now,fn,ctx,true);return;}
         p->control=SSL_new_stream(p->tls,SSL_STREAM_FLAG_UNI|SSL_STREAM_FLAG_NO_BLOCK);
         p->stream=SSL_new_stream(p->tls,SSL_STREAM_FLAG_NO_BLOCK);
@@ -286,22 +300,12 @@ static void quic_step(struct dpi_probes *ps,unsigned index,uint64_t now,dpi_prob
         if(result<=0){int error=SSL_get_error(p->stream,result);
             if(error==SSL_ERROR_WANT_READ||error==SSL_ERROR_WANT_WRITE){quic_interest(p);return;}
             bool finished=error==SSL_ERROR_ZERO_RETURN&&dpi_h3_finished(&p->h3);
-            p->chunk_done=finished;
-            if(finished&&!p->provisional){p->provisional=true;struct dpi_probe_result proof={.modification_applied=p->modification_applied,
-                .certificate_ok=true,.tls_exchange_ok=true,.exchange_ok=p->application_ok,.unique_bytes=p->body_bytes};
-                if(fn)fn(ctx,&p->leg,&proof,false,now);
-                if(p->stage==DPI_PROBE_UNUSED)return;}
+            if(!finished&&error==SSL_ERROR_ZERO_RETURN&&p->h3.frames)p->failure=DPI_PROBE_FAILURE_APPLICATION;
             complete(ps,index,now,fn,ctx,finished);return;}
         if(dpi_h3_feed(&p->h3,buffer,(size_t)result)){
             printf("event=h3-frame-reject phase=%u type=%" PRIu64 " headers=%zu frames=%u\n",p->h3.phase,p->h3.type,p->h3.header_length,p->h3.frames);fflush(stdout);p->failure=DPI_PROBE_FAILURE_APPLICATION;complete(ps,index,now,fn,ctx,false);return;}
-        p->headers_done=p->h3.final_headers;p->status=p->headers_done?p->h3.status:0;p->application_ok=p->h3.status==200||p->h3.status==206;
-        p->body_bytes=p->h3.body_bytes;p->content_length=p->h3.content_length;p->length_known=p->h3.length_known;
-        bool enough=p->headers_done&&(p->body_bytes>=DPI_CONFIRM_BYTES||!p->application_ok);
-        if(enough&&!p->provisional){p->provisional=true;struct dpi_probe_result proof={.modification_applied=p->modification_applied,
-            .certificate_ok=true,.tls_exchange_ok=true,.exchange_ok=p->application_ok,.unique_bytes=p->body_bytes};
-            if(fn)fn(ctx,&p->leg,&proof,false,now);
-                if(p->stage==DPI_PROBE_UNUSED)return;}
-        if(enough){complete(ps,index,now,fn,ctx,true);return;}
+        p->headers_done=p->h3.final_headers;p->status=p->headers_done?p->h3.status:0;
+        p->body_bytes=p->h3.body_bytes;
     }
     quic_interest(p);
 }
@@ -330,7 +334,7 @@ void dpi_probe_step(struct dpi_probes *ps,unsigned i,short revents,uint64_t now,
             struct dpi_udp_message request,reply;
             if(dpi_udp_message((const uint8_t *)p->request,p->request_length,&request)!=1||dpi_udp_message(buffer,(size_t)bytes,&reply)!=1||!dpi_udp_correlate(&request,&reply))continue;
             if(!reply.success){p->failure=DPI_PROBE_FAILURE_APPLICATION;complete(ps,i,now,fn,ctx,false);return;}
-            p->body_bytes=(uint64_t)bytes;p->application_ok=p->provisional=p->reply_correlated=p->chunk_done=true;
+            p->body_bytes=(uint64_t)bytes;p->reply_correlated=true;
             struct dpi_probe_result proof={.modification_applied=p->modification_applied,.exchange_ok=true,.reply_correlated=true,.unique_bytes=p->body_bytes};
             if(fn)fn(ctx,&p->leg,&proof,false,now);
             if(p->stage==DPI_PROBE_UNUSED)return;
@@ -355,7 +359,7 @@ void dpi_probe_step(struct dpi_probes *ps,unsigned i,short revents,uint64_t now,
                 if(SSL_get_verify_result(p->tls)!=X509_V_OK)p->failure=DPI_PROBE_FAILURE_CERTIFICATE;
                 complete(ps,i,now,fn,ctx,false);return;}
             if(SSL_get_verify_result(p->tls)!=X509_V_OK){p->failure=DPI_PROBE_FAILURE_CERTIFICATE;complete(ps,i,now,fn,ctx,false);return;}
-            p->certificate_verified=true;
+            p->certificate_verified=true;p->handshake_ms=now;
             if(!p->request_length){complete(ps,i,now,fn,ctx,true);return;}
             p->stage=DPI_PROBE_WRITE;
         }
@@ -365,10 +369,10 @@ void dpi_probe_step(struct dpi_probes *ps,unsigned i,short revents,uint64_t now,
         }
         if(p->stage==DPI_PROBE_READ){uint8_t buffer[2048];int r=SSL_read(p->tls,buffer,sizeof(buffer));
             if(r<=0){if(ssl_retry(p,r))return;
-                if(p->headers_done&&!p->chunked&&!p->length_known&&SSL_get_error(p->tls,r)==SSL_ERROR_ZERO_RETURN){
-                    p->provisional=true;p->length_known=true;p->content_length=p->body_bytes;
-                }
-                complete(ps,i,now,fn,ctx,p->headers_done&&(p->chunk_done||(p->length_known&&p->body_bytes==p->content_length)));return;}
+                bool closed=SSL_get_error(p->tls,r)==SSL_ERROR_ZERO_RETURN;
+                bool finished=closed&&p->headers_done&&!p->chunked&&!p->length_known;
+                if(closed&&!finished&&(p->headers_done||p->header_length))p->failure=DPI_PROBE_FAILURE_APPLICATION;
+                complete(ps,i,now,fn,ctx,finished);return;}
             uint64_t before_body=p->body_bytes;
             size_t off=0;
             while(off<(size_t)r&&!p->headers_done){
@@ -377,26 +381,18 @@ void dpi_probe_step(struct dpi_probes *ps,unsigned i,short revents,uint64_t now,
                 if(p->header_length>=4&&!memcmp(p->header+p->header_length-4,"\r\n\r\n",4)&&parse_headers(p)<0){
                     p->failure=DPI_PROBE_FAILURE_APPLICATION;complete(ps,i,now,fn,ctx,false);return;}
             }
-            if(p->headers_done&&p->application_ok&&off<(size_t)r&&dpi_probe_body(p,buffer+off,(size_t)r-off)){
+            if(p->headers_done&&off<(size_t)r&&dpi_probe_body(p,buffer+off,(size_t)r-off)){
                 p->failure=DPI_PROBE_FAILURE_APPLICATION;complete(ps,i,now,fn,ctx,false);return;}
             if(p->body_bytes>before_body)p->last_body_ms=now;
-            if(p->headers_done&&p->application_ok&&p->body_bytes&&!p->progress_reported){
+            if(p->headers_done&&p->body_bytes&&!p->progress_reported){
                 p->progress_reported=true;
                 struct dpi_probe_result progress={.progress_only=true,.modification_applied=p->modification_applied,
                     .tls_exchange_ok=true,.certificate_ok=p->certificate_verified,.unique_bytes=p->body_bytes};
                 if(fn)fn(ctx,&p->leg,&progress,false,now);
                 if(p->stage==DPI_PROBE_UNUSED)return;
             }
-            bool small_complete=p->length_known&&p->body_bytes==p->content_length;
-            if(p->headers_done&&(p->body_bytes>=DPI_CONFIRM_BYTES||small_complete||p->chunk_done||!p->application_ok)&&!p->provisional){
-                p->provisional=true;struct dpi_probe_result result={.modification_applied=p->modification_applied,.exchange_ok=p->application_ok,
-                    .tls_exchange_ok=true,.certificate_ok=true,.unique_bytes=p->body_bytes};
-                if(fn)fn(ctx,&p->leg,&result,false,now);
-                if(p->stage==DPI_PROBE_UNUSED)return; /* caller may cancel loser */
-            }
-            if(p->headers_done&&!p->application_ok){complete(ps,i,now,fn,ctx,true);return;}
-            if(p->headers_done && (p->chunk_done||(p->length_known&&p->body_bytes==p->content_length))){complete(ps,i,now,fn,ctx,true);return;}
-            if(p->body_bytes>=DPI_CONFIRM_BYTES&&(!p->chunked||p->body_bytes>DPI_CONFIRM_BYTES)){complete(ps,i,now,fn,ctx,true);return;} /* allow final chunk framing after exactly 64 KiB */
+            if(p->headers_done&&(p->chunk_done||(p->length_known&&p->body_bytes==p->content_length))){
+                complete(ps,i,now,fn,ctx,true);return;}
         }
     }
 }

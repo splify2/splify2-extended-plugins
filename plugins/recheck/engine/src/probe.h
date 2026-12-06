@@ -22,11 +22,10 @@ struct dpi_probe {
     uint16_t local_port;
     uint8_t local_address[16];
     short events;
-    uint64_t last_body_ms;
-    bool provisional, headers_done, length_known, modification_applied, progress_reported;
+    uint64_t last_body_ms,handshake_ms;
+    bool headers_done, length_known, modification_applied, progress_reported;
     bool chunked,chunk_done;
     unsigned status;
-    bool application_ok;
     unsigned chunk_state,trailer_bytes;
     uint64_t chunk_left;
     size_t chunk_line_length;

@@ -21,11 +21,11 @@ def inside(tmp):
     sp.run(['ip', 'link', 'set', 'lo', 'up'], check=True)
     Path('/proc/sys/net/netfilter/nf_conntrack_acct').write_text('1\n')
     hosts = tmp / 'hosts'
-    hosts.write_text('127.0.0.1 sites.test sites.test. media.test media.test. fresh.test fresh.test.\n')
+    hosts.write_text('127.0.0.1 sites.test sites.test. media.test media.test. cdn.test cdn.test. fresh.test fresh.test.\n')
     sp.run(['mount', '--bind', hosts, '/etc/hosts'], check=True)
     cert, key = tmp / 'cert', tmp / 'key'
     sp.run(['openssl', 'req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '1',
-            '-subj', '/CN=sites.test', '-addext', 'subjectAltName=DNS:sites.test,DNS:media.test,DNS:fresh.test',
+            '-subj', '/CN=sites.test', '-addext', 'subjectAltName=DNS:sites.test,DNS:media.test,DNS:cdn.test,DNS:fresh.test',
             '-keyout', key, '-out', cert], check=True, capture_output=True)
     tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     tls.load_cert_chain(cert, key)
@@ -57,7 +57,7 @@ def inside(tmp):
  }
 }''')
         domains = tmp / 'domains'
-        domains.write_text('sites sites.test\nyoutube media.test\n')
+        domains.write_text('sites sites.test\nyoutube media.test\ncdn cdn.test\n')
         path = tmp / 'path'
         path.write_text('23 lo\n'); path.chmod(0o600)
         panel, child = socket.socketpair()
@@ -82,9 +82,10 @@ def inside(tmp):
                             break
                         time.sleep(.1)
                     assert not state['running'] and state['sites']['name'] == 'fake-md5+split', state
-                    assert state['youtube']['name'] == 'direct' and state['sites']['ok'] == 1, state
+                    assert state['youtube']['no_bypass'] and state['sites']['ok'] == 1, state
+                    assert state['cdn']['no_bypass'] and state['cdn']['freeze_checked'], state
                     # A perfect result skips all remaining profiles in that lane.
-                    assert hits == {b'sites.test': 2, b'media.test': 1}, hits
+                    assert hits == {b'sites.test': 2, b'media.test': 1, b'cdn.test': 1}, hits
                     result = sp.check_output(['curl','-sS','--noproxy','*','--max-time','4','--cacert',str(cert),
                                               '--resolve','fresh.test:443:127.0.0.1','https://fresh.test/'])
                     assert result == b'good' and hits[b'fresh.test'] == 1

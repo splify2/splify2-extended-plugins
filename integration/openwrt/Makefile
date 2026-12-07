@@ -3,7 +3,7 @@ include $(TOPDIR)/rules.mk
 PKG_NAME:=recheck
 PKG_VERSION:=0.1.0
 PKG_RELEASE:=2
-PKG_LICENSE:=Proprietary MIT BSD-2-Clause GPL-3.0-only
+PKG_LICENSE:=Proprietary MIT BSD-2-Clause GPL-3.0-only Apache-2.0
 PKG_BUILD_PARALLEL:=1
 PKG_BUILD_DIR:=$(BUILD_DIR)/$(PKG_NAME)-$(PKG_VERSION)
 
@@ -46,6 +46,8 @@ define Package/recheck/install
 	$(INSTALL_DATA) ./files/COPYING $(1)/usr/share/recheck/licenses/steer-adapter.txt
 	$(INSTALL_DATA) ./source/vendor/zapret2/LICENSE.txt $(1)/usr/share/recheck/licenses/zapret2.txt
 	$(INSTALL_DATA) ./source/vendor/rfc/LICENSE.md $(1)/usr/share/recheck/licenses/rfc.txt
+	$(INSTALL_DATA) ./source/NOTICE $(1)/usr/share/recheck/licenses/preset-domains-NOTICE.txt
+	$(INSTALL_DATA) ./source/LICENSE-APACHE-2.0 $(1)/usr/share/recheck/licenses/preset-domains-Apache-2.0.txt
 endef
 
 $(eval $(call BuildPackage,recheck))

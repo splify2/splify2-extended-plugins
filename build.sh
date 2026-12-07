@@ -75,6 +75,8 @@ tree() {  # АРХ БИНАРНИК -> каталог дерева
     cp integration/openwrt/recheck-wan-event "$_r/usr/sbin/recheck-wan-event"
     cp vendor/zapret2/LICENSE.txt "$_r/usr/share/recheck/licenses/zapret2.txt"
     cp vendor/rfc/LICENSE.md "$_r/usr/share/recheck/licenses/rfc.txt"
+    cp NOTICE "$_r/usr/share/recheck/licenses/preset-domains-NOTICE.txt"
+    cp LICENSE-APACHE-2.0 "$_r/usr/share/recheck/licenses/preset-domains-Apache-2.0.txt"
     cp "build/openssl-LICENSE.txt" "$_r/usr/share/recheck/licenses/openssl.txt"
     find "$_r" -type d -exec chmod 0755 {} +
     find "$_r" -type f -exec chmod 0644 {} +

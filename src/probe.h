@@ -37,7 +37,13 @@ struct dpi_probe {
     char request[768], header[DPI_PROBE_HEADERS];
 };
 struct dpi_probe_resource { char host[254],path[256];uint16_t port; };
-struct dpi_probes { bool sample; /* bounded public GET / for a background sweep */ SSL_CTX *tls,*quic; struct dpi_probe legs[DPI_MAX_LEGS];struct dpi_probe_resource resources[4];unsigned resource_count; };
+struct dpi_probes {
+    bool sample; /* bounded public GET / for a background sweep */
+    unsigned sample_body_limit; /* TCP only: nonzero selects a plain GET and custom prefix cap */
+    SSL_CTX *tls,*quic;
+    struct dpi_probe legs[DPI_MAX_LEGS];
+    struct dpi_probe_resource resources[4];unsigned resource_count;
+};
 typedef void (*dpi_probe_fn)(void *, const struct dpi_leg *, const struct dpi_probe_result *, bool final, uint64_t now);
 int dpi_probes_init(struct dpi_probes *probes, const char *ca_file);
 /* Operator-provided HTTPS resource, exact authority, bounded idempotent GET.

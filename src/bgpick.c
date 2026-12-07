@@ -50,41 +50,59 @@ static const struct profile
     q620=R("yv-quic-default620",DPI_YV_DEFAULT620,1,M(.kind=DPI_MOD_FAKE_QUIC,.repeats=2,.position=DPI_UDP_RAW_DEFAULT620));
 #undef R
 #undef M
+#define TCP_GENERAL {&direct,&fakesplit,&fakehost,&fakehostts,&fake2split,&seqovl,&multidis,&hostfake,&fake,&midsld,&disorder,&sniext}
 static const struct profile *const catalog[BG_LANES][BG_PROFILES+1]={
-    {&direct,&fakesplit,&fakehost,&fakehostts,&fake2split,&seqovl,&multidis,&hostfake,&fake,&midsld,&disorder,&sniext},
-    {&direct,&yv08,&yvsni,&yv681,&endhost,&fakesplit,&fakehost,&fakehostts,&fake2split,&seqovl,&multidis,&midsld,&disorder},
-    {&direct,&qfake,&qfake2,&qfakedis,&qfake2dis,&qsplit,&qdisorder},
-    {&direct,&q620,&qfake,&qfake2,&qfakedis,&qfake2dis,&qsplit,&qdisorder}
+    [BG_TCP_SITES]=TCP_GENERAL,
+    [BG_TCP_YOUTUBE]={&direct,&yv08,&yvsni,&yv681,&endhost,&fakesplit,&fakehost,&fakehostts,&fake2split,&seqovl,&multidis,&midsld,&disorder},
+    [BG_TCP_CDN]=TCP_GENERAL,
+    [BG_QUIC_SITES]={&direct,&qfake,&qfake2,&qfakedis,&qfake2dis,&qsplit,&qdisorder},
+    [BG_QUIC_YOUTUBE]={&direct,&q620,&qfake,&qfake2,&qfakedis,&qfake2dis,&qsplit,&qdisorder}
 };
-static const char *const defaults[][BG_HOSTS]={
-    {"discord.com","rutracker.org","www.gosuslugi.ru","instagram.com","facebook.com","ntc.party","nalog.ru","lkfl2.nalog.ru","rutube.ru","nnmclub.to","rutor.info","openwrt.org","x.com","forum.ru-board.com","play.google.com","downloads.openwrt.org","raw.githubusercontent.com","esia.gosuslugi.ru"},
-    {
-        "youtube.com","i.ytimg.com","manifest.googlevideo.com",
-        "youtu.be","i9.ytimg.com","yt3.ggpht.com",
-        "yt4.ggpht.com","googleapis.com","jnn-pa.googleapis.com",
-        "googleusercontent.com","signaler-pa.youtube.com","youtubei.googleapis.com",
-        "yt3.googleusercontent.com","rr4---sn-4g5e6nze.googlevideo.com","rr4---sn-5go7yner.googlevideo.com",
-        "rr4---sn-q4flrnsl.googlevideo.com","rr5---sn-n8v7knez.googlevideo.com","rr2---sn-q4fl6ndl.googlevideo.com",
-        "rr1---sn-q4fl6n6y.googlevideo.com","rr1---sn-aj5go5-53.googlevideo.com","rr1---sn-4axm-n8vs.googlevideo.com",
-        "rr14---sn-n8v7kn7r.googlevideo.com","rr16---sn-axq7sn76.googlevideo.com","rr4---sn-jvhnu5g-c35d.googlevideo.com",
-        "rr1---sn-8ph2xajvh-5xge.googlevideo.com","rr1---sn-xguxaxjvh-gufl.googlevideo.com","rr1---sn-gvnuxaxjvh-jx3z.googlevideo.com",
-        "rr1---sn-gvnuxaxjvh-jx3l.googlevideo.com","rr1---sn-gvnuxaxjvh-o8ge.googlevideo.com","rr5---sn-gvnuxaxjvh-n8vk.googlevideo.com",
-        "rr10---sn-gvnuxaxjvh-304z.googlevideo.com","rr12---sn-gvnuxaxjvh-bvwz.googlevideo.com","rr3---sn-ug5onuxaxjvh-n8v6.googlevideo.com",
-        "rr1---sn-ug5onuxaxjvh-p5ge.googlevideo.com","rr1---sn-ug5onuxaxjvh-p3ul.googlevideo.com","rr1---sn-ug5onuxaxjvh-n8v6.googlevideo.com",
-        "rr1---sn-u5uuxaxjvhg0-ocje.googlevideo.com"
+#undef TCP_GENERAL
+static const unsigned lane_group[BG_LANES]={
+    [BG_TCP_SITES]=BG_SITES,[BG_TCP_YOUTUBE]=BG_YOUTUBE,[BG_TCP_CDN]=BG_CDN,
+    [BG_QUIC_SITES]=BG_SITES,[BG_QUIC_YOUTUBE]=BG_YOUTUBE
+};
+static const char *const group_names[BG_GROUPS]={"sites","youtube","cdn"};
+static const char *const lane_names[BG_LANES]={"sites","youtube","cdn","quic-sites","quic-youtube"};
+static const char *const defaults[BG_GROUPS][BG_HOSTS]={
+    [BG_SITES]={"discord.com","rutracker.org","www.gosuslugi.ru","instagram.com","facebook.com","ntc.party","nalog.ru","lkfl2.nalog.ru","rutube.ru","nnmclub.to","rutor.info","openwrt.org","x.com","forum.ru-board.com","play.google.com","downloads.openwrt.org","raw.githubusercontent.com","esia.gosuslugi.ru"},
+    [BG_YOUTUBE]={
+        "youtu.be","youtube.com","i.ytimg.com",
+        "i9.ytimg.com","yt3.ggpht.com","yt4.ggpht.com",
+        "googleapis.com","jnn-pa.googleapis.com","googleusercontent.com",
+        "signaler-pa.youtube.com","youtubei.googleapis.com","manifest.googlevideo.com",
+        "yt3.googleusercontent.com","rr4---sn-q4flrnsl.googlevideo.com","rr5---sn-n8v7knez.googlevideo.com",
+        "rr2---sn-q4fl6ndl.googlevideo.com","rr1---sn-q4fl6n6y.googlevideo.com","rr1---sn-4axm-n8vs.googlevideo.com",
+        "rr2---sn-hgn7ynek.googlevideo.com","rr14---sn-n8v7kn7r.googlevideo.com","rr16---sn-axq7sn76.googlevideo.com",
+        "rr4---sn-jvhnu5g-c35d.googlevideo.com","rr1---sn-8ph2xajvh-5xge.googlevideo.com","rr1---sn-xguxaxjvh-gufl.googlevideo.com",
+        "rr1---sn-gvnuxaxjvh-5gie.googlevideo.com","rr1---sn-gvnuxaxjvh-o8ge.googlevideo.com","rr5---sn-gvnuxaxjvh-n8vk.googlevideo.com",
+        "rr10---sn-gvnuxaxjvh-304z.googlevideo.com","rr12---sn-gvnuxaxjvh-bvwz.googlevideo.com","rr1---sn-ug5onuxaxjvh-p3ul.googlevideo.com",
+        "rr1---sn-ug5onuxaxjvh-n8v6.googlevideo.com","rr1---sn-u5uuxaxjvhg0-ocje.googlevideo.com",
+    },
+    [BG_CDN]={
+#include "bg_cdn_hosts.h"
     }
 };
 static bool suffix(const char *host,const char *root){
     size_t n=strlen(host),r=strlen(root);if(n&&host[n-1]=='.')--n;
     return n>=r&&(n==r||host[n-r-1]=='.')&&!strncasecmp(host+n-r,root,r);
 }
+static bool cdn(const struct bgpick *b,const char *s){
+    size_t n=strlen(s);if(n&&s[n-1]=='.')--n;
+    for(unsigned i=0;i<b->group[BG_CDN].count;++i){
+        const char *entry=b->group[BG_CDN].hosts[i];
+        if(strlen(entry)==n&&!strncasecmp(s,entry,n))return true;
+    }
+    return false;
+}
 static bool yv(const struct bgpick *b,const char *s){
     static const char *const roots[]={"googlevideo.com","ytimg.com","youtube.com","youtu.be","youtube-nocookie.com","ggpht.com","yt3.googleusercontent.com","youtubei.googleapis.com","jnn-pa.googleapis.com"};
     for(unsigned i=0;i<sizeof(roots)/sizeof(*roots);++i)if(suffix(s,roots[i]))return true;
-    for(unsigned i=0;i<b->group[1].count;++i){
-        const char *entry=b->group[1].hosts[i];
+    for(unsigned i=0;i<b->group[BG_YOUTUBE].count;++i){
+        const char *entry=b->group[BG_YOUTUBE].hosts[i];
         /* An apex in ZM's test URLs need not own every Google API / user subdomain. */
-        if(!b->group[1].custom&&(!strcmp(entry,"googleapis.com")||!strcmp(entry,"googleusercontent.com"))){
+        if(!b->group[BG_YOUTUBE].custom&&(!strcmp(entry,"googleapis.com")||!strcmp(entry,"googleusercontent.com"))){
             if(!strcasecmp(s,entry))return true;
         }else if(suffix(s,entry))return true;
     }
@@ -105,18 +123,18 @@ int bg_init(struct bgpick *b,const struct dpi_probes *contexts,const char *file,
     memset(b,0,sizeof(*b));b->pipe=-1;b->hours=hours;b->probes.sample=true;
     if(contexts){b->probes.tls=contexts->tls;b->probes.quic=contexts->quic;}
     for(unsigned i=0;i<DPI_MAX_LEGS;++i)b->probes.legs[i].fd=-1;
-    for(unsigned g=0;g<2;++g)for(unsigned i=0;i<BG_HOSTS&&defaults[g][i];++i){strcpy(b->group[g].hosts[i],defaults[g][i]);++b->group[g].count;}
+    for(unsigned g=0;g<BG_GROUPS;++g)for(unsigned i=0;i<BG_HOSTS&&defaults[g][i];++i){strcpy(b->group[g].hosts[i],defaults[g][i]);++b->group[g].count;}
     if(!file)return 0;
     int fd=open(file,O_RDONLY|O_CLOEXEC|O_NOFOLLOW|O_NONBLOCK);if(fd<0)return -1;
     struct stat st;if(fstat(fd,&st)||!S_ISREG(st.st_mode)||st.st_size>32768){close(fd);errno=EINVAL;return -1;}
     FILE *f=fdopen(fd,"r");if(!f){close(fd);return -1;}
-    bool seen[2]={false,false};char line[320];unsigned lines=0;
+    bool seen[BG_GROUPS]={0};char line[320];unsigned lines=0;
     while(fgets(line,sizeof(line),f)){
         char group[12],host[254],extra;
         if(++lines>256||(!strchr(line,'\n')&&!feof(f)))goto bad;
         if(sscanf(line," %c",&extra)!=1||extra=='#')continue;
         if(sscanf(line,"%11s %253s %c",group,host,&extra)!=2||!valid_host(host))goto bad;
-        unsigned g=!strcmp(group,"youtube");if(!g&&strcmp(group,"sites"))goto bad;
+        unsigned g=0;while(g<BG_GROUPS&&strcmp(group,group_names[g]))++g;if(g==BG_GROUPS)goto bad;
         struct bg_group *v=&b->group[g];if(!seen[g]){v->count=0;v->custom=seen[g]=true;}
         for(unsigned j=0;j<v->count;++j)if(!strcmp(v->hosts[j],host))goto bad;
         if(v->count==BG_HOSTS)goto bad;
@@ -126,13 +144,15 @@ int bg_init(struct bgpick *b,const struct dpi_probes *contexts,const char *file,
     return fclose(f);
 bad: fclose(f);errno=EINVAL;return -1;
 }
-static unsigned count(const struct bgpick *b,unsigned g){return b->group[g].count<BG_SAMPLE?b->group[g].count:BG_SAMPLE;}
 struct addr {uint8_t family,bytes[16];};
+typedef struct addr resolved_hosts[BG_GROUPS][BG_HOSTS];
+_Static_assert(sizeof(resolved_hosts)<=4096,"resolver reply must fit in Linux PIPE_BUF");
+_Static_assert(BG_HOSTS<=64,"host masks must cover the entire group");
 /* One bounded pipe write (< PIPE_BUF); no DNS, disk I/O or wait for DNS on the NFQUEUE thread. */
 static int resolve_start(struct bgpick *b,uint32_t epoch){
-    for(unsigned g=0;g<2;++g)for(unsigned i=0;i<count(b,g);++i){struct bg_group *v=&b->group[g];
+    for(unsigned g=0;g<BG_GROUPS;++g)for(unsigned i=0;i<b->group[g].count;++i){
         struct dpi_target *t=&b->targets[g][i];*t=(struct dpi_target){.proto=6,.port=443,.path_epoch=epoch};
-        strcpy(t->host,v->hosts[(v->offset+i)%v->count]);}
+        strcpy(t->host,b->group[g].hosts[i]);}
     int fd[2];if(pipe2(fd,O_CLOEXEC|O_NONBLOCK))return -1;
     pid_t pid=fork();if(pid<0){close(fd[0]);close(fd[1]);return -1;}
     if(!pid){
@@ -141,9 +161,9 @@ static int resolve_start(struct bgpick *b,uint32_t epoch){
         if(syscall(SYS_close_range,4u,~0u,0u)<0)
 #endif
         {long max=sysconf(_SC_OPEN_MAX);for(int i=4;i<max;++i)close(i);}
-        signal(SIGALRM,SIG_DFL);alarm(25);(void)setpriority(PRIO_PROCESS,0,15);
-        struct addr a[2][BG_SAMPLE]={0};
-        for(unsigned g=0;g<2;++g)for(unsigned i=0;i<count(b,g);++i){
+        signal(SIGALRM,SIG_DFL);alarm(BG_DNS_SECONDS);(void)setpriority(PRIO_PROCESS,0,15);
+        resolved_hosts a={0};
+        for(unsigned g=0;g<BG_GROUPS;++g)for(unsigned i=0;i<b->group[g].count;++i){
             struct addrinfo hints={.ai_socktype=SOCK_STREAM},*result;char fqdn[256];
             snprintf(fqdn,sizeof(fqdn),"%s.",b->targets[g][i].host);
             if(getaddrinfo(fqdn,NULL,&hints,&result))continue;
@@ -161,33 +181,58 @@ static void finish(struct bgpick *b){
     if(b->running)dpi_probe_cancel(&b->probes,0);
     b->resolving=b->running=false;
 }
+static void end_round(struct bgpick *b,uint64_t now){
+    finish(b);
+    b->earliest=now+BG_COOLDOWN;
+    if(b->due<b->earliest)b->due=b->earliest;
+}
 void bg_reset(struct bgpick *b,uint64_t now){
     finish(b);b->due=now>b->earliest?now:b->earliest;
     memset(b->lanes,0,sizeof(b->lanes));
 }
 void bg_close(struct bgpick *b){finish(b);if(b->resolver>0)while(waitpid(b->resolver,NULL,0)<0&&errno==EINTR){}b->resolver=0;}
 static void advance(struct bgpick *b,bool ok,uint64_t now){
-    unsigned n=count(b,b->lane%BG_GROUPS);
+    unsigned g=lane_group[b->lane],n=b->group[g].count;
     struct bg_result *best=&b->pending[b->lane];
-    b->score+=ok;++b->h;b->pace=now+200;
-    /* Later profiles lose ties. Prune only when even all remaining successes
-     * cannot win; a missing first DNS reply is not grounds for elimination. */
-    if(b->h<n&&(!b->profile||b->score+n-b->h>best->ok))return;
-    if(!b->profile||b->score>best->ok)*best=(struct bg_result){b->profile,b->score,n,0};
+    const uint64_t bit=UINT64_C(1)<<b->h;
+    if(!b->profile){
+        if(ok)++best->direct;
+        else if(b->targets[g][b->h].family)b->candidates|=bit;
+    }else if(ok){
+        b->covered|=bit;
+        ++b->score;
+    }
+    b->pace=now+BG_PACE_MS;
+    do { ++b->h; } while(b->profile&&b->h<n&&!(b->candidates&(UINT64_C(1)<<b->h)));
+    if(b->h<n)return;
+    if(b->score>best->ok){best->profile=b->profile;best->ok=b->score;}
     b->score=b->h=0;
     ++b->profile;
-    if(best->ok<n&&catalog[b->lane][b->profile])return;
+    /* A profile losing on score may still contribute a new host to the union.
+     * Only a winner covering every candidate proves no more evidence is needed. */
+    if(catalog[b->lane][b->profile]&&best->ok<(unsigned)__builtin_popcountll(b->candidates)){
+        while(!(b->candidates&(UINT64_C(1)<<b->h)))++b->h;
+        return;
+    }
+    best->hosts=n;
+    best->total=(unsigned)__builtin_popcountll(b->covered);
+    best->dead=n-best->direct-best->total;
+    /* A strong baseline with no demonstrated benefit; one dead endpoint
+     * is tolerable only when at least 90% of the full group worked directly. */
+    best->no_bypass=!best->total&&best->dead<=1&&10*best->direct>=9*n;
+    b->candidates=b->covered=0;
     b->profile=0;
     unsigned lanes=b->probes.quic?BG_LANES:BG_GROUPS;
     if(++b->lane<lanes)return;
     uint64_t at=(uint64_t)time(NULL);
     for(unsigned i=0;i<lanes;++i){b->pending[i].at=at;b->lanes[i].result=b->pending[i];b->lanes[i].observations=0;}
-    for(unsigned g=0;g<BG_GROUPS;++g){struct bg_group *v=&b->group[g];v->offset=(v->offset+count(b,g))%v->count;}
-    finish(b);
+    end_round(b,now);
 }
 static void sample_result(void *ctx,const struct dpi_leg *leg,const struct dpi_probe_result *r,bool final,uint64_t now){
-    if(final)advance(ctx,r->certificate_ok&&r->exchange_ok&&r->status>=200&&r->status<=599&&
-        r->status!=451&&(!leg->recipe.count||r->modification_applied),now);
+    struct bgpick *b=ctx;
+    if(final)advance(b,r->certificate_ok&&r->exchange_ok&&r->status>=200&&r->status<=599&&
+        r->status!=451&&(!leg->recipe.count||r->modification_applied)&&
+        (b->lane!=BG_TCP_CDN||r->body_complete||r->unique_bytes>=BG_CDN_BYTES),now);
 }
 void bg_tick(struct bgpick *b,uint64_t now,uint32_t epoch,const char *iface,uint32_t mark,bool busy,short events){
     if(b->resolver>0&&waitpid(b->resolver,NULL,WNOHANG)==b->resolver)b->resolver=0;
@@ -198,21 +243,24 @@ void bg_tick(struct bgpick *b,uint64_t now,uint32_t epoch,const char *iface,uint
         b->earliest=now+BG_COOLDOWN;b->due=now+(uint64_t)b->hours*3600000;
         if(resolve_start(b,epoch))return;
         b->running=true;b->end=now+BG_ROUND_MS;b->pace=now;b->attempts=b->packets=b->lane=b->h=b->profile=b->score=0;
+        b->candidates=b->covered=0;
         memset(b->pending,0,sizeof(b->pending));return;
     }
-    if(now>=b->end||b->packets>=BG_PACKET_LIMIT){finish(b);return;}
-    if(b->resolving){struct addr a[2][BG_SAMPLE];ssize_t n=read(b->pipe,a,sizeof(a));
+    if(now>=b->end||b->packets>=BG_PACKET_LIMIT){end_round(b,now);return;}
+    if(b->resolving){resolved_hosts a;ssize_t n=read(b->pipe,a,sizeof(a));
         if(n<0&&(errno==EAGAIN||errno==EINTR))return;
-        if(n!=sizeof(a)){finish(b);return;}
+        if(n!=sizeof(a)){end_round(b,now);return;}
         close(b->pipe);b->pipe=-1;b->resolving=false;
-        for(unsigned g=0;g<2;++g)for(unsigned i=0;i<count(b,g);++i){b->targets[g][i].family=a[g][i].family;memcpy(b->targets[g][i].address,a[g][i].bytes,16);}
+        for(unsigned g=0;g<BG_GROUPS;++g)for(unsigned i=0;i<b->group[g].count;++i){b->targets[g][i].family=a[g][i].family;memcpy(b->targets[g][i].address,a[g][i].bytes,16);}
     }
     struct dpi_probe *p=&b->probes.legs[0];
-    if(busy){if(p->stage!=DPI_PROBE_UNUSED)dpi_probe_cancel(&b->probes,0);return;}
+    if(busy){if(p->stage!=DPI_PROBE_UNUSED){dpi_probe_cancel(&b->probes,0);b->pace=now+BG_PACE_MS;}return;}
     if(p->stage!=DPI_PROBE_UNUSED){dpi_probe_step(&b->probes,0,events,now,sample_result,b);return;}
     if(now<b->pace)return;
-    if(++b->attempts>BG_ATTEMPT_LIMIT){finish(b);return;}
-    struct dpi_leg leg={.target=b->targets[b->lane%BG_GROUPS][b->h],.recipe=catalog[b->lane][b->profile]->recipe,.deadline_ms=now+6000};
+    if(b->attempts>=BG_ATTEMPT_LIMIT){end_round(b,now);return;}
+    ++b->attempts;b->leg_packets=0;
+    b->probes.sample_body_limit=b->lane==BG_TCP_CDN?BG_CDN_BYTES:0;
+    struct dpi_leg leg={.target=b->targets[lane_group[b->lane]][b->h],.recipe=catalog[b->lane][b->profile]->recipe,.deadline_ms=now+BG_PROBE_MS};
     if(b->lane>=BG_GROUPS){leg.target.proto=17;leg.target.variant=1;}
     if(!leg.target.family||!dpi_recipe_target_allowed(&leg.recipe,&leg.target)||dpi_probe_start(&b->probes,&leg,iface,mark)<0)advance(b,false,now);
     else ++b->started;
@@ -220,13 +268,14 @@ void bg_tick(struct bgpick *b,uint64_t now,uint32_t epoch,const char *iface,uint
 const struct dpi_recipe *bg_default(const struct bgpick *b,const struct dpi_target *t,unsigned *group){
     bool quic=t->proto==17&&t->variant==1;
     if(!b->hours||t->path_epoch!=b->epoch||(!quic&&t->proto!=6)||t->port!=443||!t->host[0])return NULL;
-    *group=(quic?BG_GROUPS:0)+yv(b,t->host);
+    *group=!quic&&cdn(b,t->host)?BG_TCP_CDN:
+        quic?(yv(b,t->host)?BG_QUIC_YOUTUBE:BG_QUIC_SITES):(yv(b,t->host)?BG_TCP_YOUTUBE:BG_TCP_SITES);
     const struct bg_result *r=&b->lanes[*group].result;
     const struct dpi_recipe *recipe=&catalog[*group][r->profile]->recipe;
-    return r->ok&&dpi_recipe_target_allowed(recipe,t)?recipe:NULL;
+    return (r->ok||r->no_bypass)&&dpi_recipe_target_allowed(recipe,t)?recipe:NULL;
 }
 void bg_health(struct bgpick *b,unsigned g,uint64_t host,bool ok,uint64_t now){
-    struct bg_lane *v=&b->lanes[g];if(!v->result.ok||b->running)return;
+    struct bg_lane *v=&b->lanes[g];if((!v->result.ok&&!v->result.no_bypass)||b->running)return;
     unsigned n=v->observations<8?v->observations:8,i=0;
     for(;i<n;++i)if(v->health[i].host==host)break;
     if(i==n)i=(v->observations++)%8;
@@ -234,20 +283,25 @@ void bg_health(struct bgpick *b,unsigned g,uint64_t host,bool ok,uint64_t now){
     if(v->observations<4)return;
     n=v->observations<8?v->observations:8;unsigned successes=0;
     for(i=0;i<n;++i)successes+=v->health[i].ok;
+    unsigned tested=v->result.no_bypass?v->result.hosts:v->result.total;
+    unsigned passed=v->result.no_bypass?v->result.direct:v->result.ok;
     /* At least 25 percentage points below the last measured fraction. */
-    if(4*successes*v->result.total+n*v->result.total<=4*n*v->result.ok){uint64_t next=now>b->earliest?now:b->earliest;if(next<b->due)b->due=next;}
+    if(4*successes*tested+n*tested<=4*n*passed){uint64_t next=now>b->earliest?now:b->earliest;if(next<b->due)b->due=next;}
 }
 static void result_json(const struct bgpick *b,unsigned lane,char *dst,size_t cap){
     const struct bg_result *r=&b->lanes[lane].result;
     char name[40]="null";
-    if(r->ok)snprintf(name,sizeof(name),"\"%s\"",catalog[lane][r->profile]->name);
-    snprintf(dst,cap,"{\"name\":%s,\"ok\":%u,\"total\":%u,\"at\":%" PRIu64 "}",name,r->ok,r->total,r->at);
+    if(r->ok||r->no_bypass)snprintf(name,sizeof(name),"\"%s\"",catalog[lane][r->profile]->name);
+    snprintf(dst,cap,"{\"name\":%s,\"ok\":%u,\"total\":%u,\"direct\":%u,\"dead\":%u,\"hosts\":%u,\"at\":%" PRIu64
+        ",\"no_bypass\":%s%s}",name,r->ok,r->total,r->direct,r->dead,r->hosts,r->at,r->no_bypass?"true":"false",
+        lane!=BG_TCP_CDN?"":r->at?",\"freeze_checked\":true":",\"freeze_checked\":false");
 }
 int bg_json(const struct bgpick *b,char *dst,size_t cap){
     const char *phase=!b->hours?"disabled":!b->running?"idle":b->resolving?"dns":
-        (const char *[]){"sites","youtube","quic-sites","quic-youtube"}[b->lane];
-    char r[BG_LANES][112],q[256]="null";
+        lane_names[b->lane];
+    char r[BG_LANES][176],q[384]="null";
     for(unsigned i=0;i<BG_LANES;++i)result_json(b,i,r[i],sizeof(r[i]));
-    if(b->probes.quic)snprintf(q,sizeof(q),"{\"sites\":%s,\"youtube\":%s}",r[2],r[3]);
-    return snprintf(dst,cap,"{\"sites\":%s,\"youtube\":%s,\"quic\":%s,\"running\":%s,\"phase\":\"%s\"}",r[0],r[1],q,b->running?"true":"false",phase);
+    if(b->probes.quic)snprintf(q,sizeof(q),"{\"sites\":%s,\"youtube\":%s}",r[BG_QUIC_SITES],r[BG_QUIC_YOUTUBE]);
+    return snprintf(dst,cap,"{\"sites\":%s,\"youtube\":%s,\"cdn\":%s,\"quic\":%s,\"running\":%s,\"phase\":\"%s\"}",
+        r[BG_TCP_SITES],r[BG_TCP_YOUTUBE],r[BG_TCP_CDN],q,b->running?"true":"false",phase);
 }

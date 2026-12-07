@@ -1,0 +1,20 @@
+ReCheck — атрибуция встроенных списков фоновой проверки
+
+Группа cdn содержит снимок полей host из набора ru/tcp-16-20/suite.v2.json
+проекта hyperion-cs/dpi-checkers, распространяемого по Apache License 2.0.
+https://github.com/hyperion-cs/dpi-checkers/blob/main/ru/tcp-16-20/suite.v2.json
+Изменение: извлечены только имена хостов; данные преобразованы в список C.
+
+Списки sites и youtube заимствованы из Zapret Manager; список youtube
+синхронизирован с TEST_YT_DOMAINS в ZapretManager_LuCI.sh (fba92711b994).
+Zapret Manager
+Copyright 2026 StressOzz
+Author: StressOzz
+https://github.com/StressOzz/Zapret-Manager
+This product includes software developed by StressOzz
+(https://github.com/StressOzz/Zapret-Manager).
+Zapret Manager downloads, installs and configures third-party software
+(Zapret, sing-box, Mihomo, WARP and others). That software is not part of
+Zapret Manager and is distributed by its authors under their own licenses.
+
+Текст лицензии: LICENSE-APACHE-2.0.

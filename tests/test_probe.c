@@ -20,28 +20,38 @@ static void tls_cases(void){
     assert(X509_set_issuer_name(cert,subject)&&X509_set_pubkey(cert,key)&&X509_sign(cert,key,EVP_sha256())>0);
     assert(SSL_CTX_use_certificate(server,cert)&&SSL_CTX_use_PrivateKey(server,key));
     SSL_CTX_set_verify(client,SSL_VERIFY_PEER,NULL);assert(X509_STORE_add_cert(SSL_CTX_get_cert_store(client),cert));
-    static char large[70080];
-    strcpy(large,"HTTP/1.1 200 OK\r\nContent-Length: 70000\r\n\r\n");
-    memset(large+strlen(large),'x',70000);
-    static const struct {const char *response;unsigned status,bytes;enum dpi_probe_failure failure;} replies[]={
-        {NULL,0,0,0},{NULL,0,0,DPI_PROBE_FAILURE_CERTIFICATE},
-        {"HTTP/1.1 403 Forbidden\r\n\r\n",403,0,0},
-        {"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n",200,0,0},
-        {"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nabc",200,3,0},
-        {"HTTP/1.1 206 Partial Content\r\nContent-Length: 3\r\n\r\nabc",206,3,0},
-        {"HTTP/1.1 301 Moved\r\nLocation: https://other.test/\r\nContent-Length: 3\r\n\r\nabc",301,3,0},
-        {"HTTP/1.1 404 Missing\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\n\r\n",404,3,0},
-        {"HTTP/1.1 404 Missing\r\nContent-Length: 5\r\n\r\nabc",404,3,DPI_PROBE_FAILURE_APPLICATION},
-        {"HTTP/1.1 301 Moved\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n",301,3,DPI_PROBE_FAILURE_APPLICATION},
-        {"HTTP/1.1 103 Early Hints\r\n\r\nHTTP/1.1 204 No Content\r\n\r\n",204,0,0},
-        {"HTTP/1.1 304 Not Modified\r\nContent-Length: 12345\r\n\r\n",304,0,0},
-        {"",0,0,DPI_PROBE_FAILURE_TIMEOUT},
-        {large,200,65536,0}, /* Server ignored Range: sample only, not a complete body. */
+    static char large[70080],freeze[19000];
+    const char *large_header="HTTP/1.1 200 OK\r\nContent-Length: 70000\r\n\r\n";
+    strcpy(large,large_header);
+    memset(large+strlen(large_header),'x',70000);
+    strcpy(freeze,large_header);
+    memset(freeze+strlen(large_header),'x',18*1024);
+    static const struct {
+        const char *response;unsigned status,bytes;enum dpi_probe_failure failure;
+        unsigned sample_limit;bool prefix,stall;
+    } replies[]={
+        {NULL,0,0,0,0,false,false},{NULL,0,0,DPI_PROBE_FAILURE_CERTIFICATE,0,false,false},
+        {"HTTP/1.1 403 Forbidden\r\n\r\n",403,0,0,0,false,false},
+        {"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n",200,0,0,0,false,false},
+        {"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nabc",200,3,0,0,false,false},
+        {"HTTP/1.1 206 Partial Content\r\nContent-Length: 3\r\n\r\nabc",206,3,0,0,false,false},
+        {"HTTP/1.1 301 Moved\r\nLocation: https://other.test/\r\nContent-Length: 3\r\n\r\nabc",301,3,0,0,false,false},
+        {"HTTP/1.1 404 Missing\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\n\r\n",404,3,0,0,false,false},
+        {"HTTP/1.1 404 Missing\r\nContent-Length: 5\r\n\r\nabc",404,3,DPI_PROBE_FAILURE_APPLICATION,0,false,false},
+        {"HTTP/1.1 301 Moved\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n",301,3,DPI_PROBE_FAILURE_APPLICATION,0,false,false},
+        {"HTTP/1.1 103 Early Hints\r\n\r\nHTTP/1.1 204 No Content\r\n\r\n",204,0,0,0,false,false},
+        {"HTTP/1.1 304 Not Modified\r\nContent-Length: 12345\r\n\r\n",304,0,0,0,false,false},
+        {"",0,0,DPI_PROBE_FAILURE_TIMEOUT,0,false,false},
+        {large,200,65536,0,65536,true,false},
+        {large,200,24*1024,0,24*1024,true,false},
+        {freeze,200,18*1024,DPI_PROBE_FAILURE_TIMEOUT,24*1024,false,true},
+        {freeze,200,18*1024,DPI_PROBE_FAILURE_APPLICATION,24*1024,false,false},
+        {"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nabc",200,3,0,24*1024,false,false},
     };
     for(unsigned i=0;i<sizeof(replies)/sizeof(*replies);++i){
         const char *response=replies[i].response;
         struct dpi_probes ps={0};struct dpi_probe *p=&ps.legs[0];struct observed o={0};
-        ps.sample=response==large;
+        ps.sample=replies[i].sample_limit!=0;ps.sample_body_limit=replies[i].sample_limit==65536?0:replies[i].sample_limit;
         p->fd=-1;p->stage=DPI_PROBE_TLS;p->leg.target.proto=6;p->leg.deadline_ms=ps.sample?6000:100;
         p->tls=SSL_new(client);SSL *peer=SSL_new(server);BIO *a=NULL,*b=NULL;
         assert(peer&&p->tls&&BIO_new_bio_pair(&a,0,&b,ps.sample?100000:0)==1);
@@ -56,13 +66,14 @@ static void tls_cases(void){
             if(response&&SSL_is_init_finished(peer)&&!sent){char buf[256];int n=SSL_read(peer,buf,sizeof(buf));
                 if(n>0){assert((size_t)n==p->request_length&&!memcmp(buf,p->request,(size_t)n));
                     if(*response){assert(SSL_write(peer,response,(int)strlen(response))==(int)strlen(response));
-                        (void)SSL_shutdown(peer);}
+                        if(!replies[i].stall)(void)SSL_shutdown(peer);}
                     sent=true;}}
         }
+        if(replies[i].stall){assert(sent&&!o.done);dpi_probe_step(&ps,0,0,3100,observe,&o);}
         assert(o.done);const struct dpi_probe_result *r=&o.result;
         bool complete=response&&!replies[i].failure;
         assert(r->failure==replies[i].failure&&r->status==replies[i].status&&r->unique_bytes==replies[i].bytes);
-        assert(r->body_complete==(complete&&!ps.sample)&&r->exchange_ok==complete);
+        assert(r->body_complete==(complete&&!replies[i].prefix)&&r->exchange_ok==complete);
         assert(r->certificate_ok==(i!=1)&&r->tls_exchange_ok==(i!=1));
         assert(r->handshake_only==(i==0||(response&&!*response)));
         if(response)assert(sent);

@@ -277,12 +277,15 @@ static void mark_applied(struct live *l,const struct pkt *p){
     dpi_probe_applied(&l->probes,p);
     if(l->bg.running)dpi_probe_applied(&l->bg.probes,p);
 }
-/* Count our generated segments as well as the NFQUEUE prefix. A budget hit
- * leaves the original packet alone; client/foreground traffic has no such cap. */
+/* Also charge generated segments. This budgets NFQUEUE work and injection,
+ * not socket traffic outside the queued prefix. */
+static bool preset_take_packets(struct bgpick *b,unsigned count){
+    if(count>BG_PACKET_LIMIT-b->packets||count>BG_LEG_PACKET_LIMIT-b->leg_packets)return false;
+    b->packets+=count;b->leg_packets+=count;return true;
+}
 static bool preset_batch_allowed(struct live *l,const struct pkt *tuple,unsigned count){
     if(!tuple||!l->bg.running||!dpi_probe_recipe(&l->bg.probes,tuple))return true;
-    if(count>BG_PACKET_LIMIT-l->bg.packets){l->bg.packets=BG_PACKET_LIMIT;return false;}
-    l->bg.packets+=count;return true;
+    return preset_take_packets(&l->bg,count);
 }
 static void held_release(struct live *l,struct held_hello *h,unsigned verdict) {
     for(unsigned i=0;i<h->count;++i)if(dpi_nfq_verdict(&l->queue,h->packets[i].q.id,verdict))stop=1;
@@ -1156,7 +1159,7 @@ static int queued(void *ctx,const struct dpi_nfq_packet *q) {
         memcpy(probe_packet.src,q->original_source,16);probe_packet.sport=q->original_sport;}
     const struct dpi_recipe *recipe=dpi_probe_recipe(&l->probes,&probe_packet);
     if(!recipe&&l->bg.running&&((q->mark|q->ct.mark)&l->probe_mark)){recipe=dpi_probe_recipe(&l->bg.probes,&probe_packet);
-        if(recipe&&(l->bg.packets>=BG_PACKET_LIMIT||++l->bg.packets>=BG_PACKET_LIMIT))return NF_ACCEPT;}
+        if(recipe&&!preset_take_packets(&l->bg,1))return NF_ACCEPT;}
     bool probe=recipe!=NULL||(q->mark&l->probe_mark)!=0||(q->ct.mark&l->probe_mark)!=0;
     struct dpi_hello_name name={0};struct dpi_quic_name quic={0};uint64_t id=q->flow_id;
     if(packet.proto==17){
@@ -1431,7 +1434,8 @@ static int panel_command(struct live *l,int fd) {
     if(read(fd,&op,1)!=1)return -1;
     if(op=='I'){
         /* Legacy helpers scan four integers and ignore the rest of the line. */
-        char json[640];bg_json(&l->bg,json,sizeof(json));
+        char json[BG_JSON_CAP];
+        int n=bg_json(&l->bg,json,sizeof(json));if(n<0||(size_t)n>=sizeof(json))return -1;
         return dprintf(fd,"%" PRIu64 " %" PRIu64 " %" PRIu64 " %" PRIu64 " %s\n",
             l->queue.received,l->watch.received,l->queue.verdicts+l->watch.verdicts,l->probes_started+l->bg.started,json);
     }

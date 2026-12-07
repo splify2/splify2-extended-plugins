@@ -6,7 +6,7 @@
 #include <fcntl.h>
 
 static void request(struct live *l,int pair[2],char op,const char *expected) {
-    char line[512]={0};
+    char line[BG_JSON_CAP+128]={0};
     assert(write(pair[0],&op,1)==1);
     assert(panel_command(l,pair[1])>0);
     assert(read(pair[0],line,sizeof(line)-1)==(ssize_t)strlen(expected));
@@ -174,7 +174,7 @@ static void cold_quic(void){
     struct dpi_nfq_packet q={.id=1,.tracked=true,.payload=bytes,.length=sizeof(bytes)};
     l.bg.lanes[0].result=(struct bg_result){.profile=1,.ok=1,.total=1,.at=1};
     assert(queued(&l,&q)==NF_ACCEPT&&!l.modified); /* only TCP was measured */
-    l.bg.lanes[2].result=(struct bg_result){.profile=5,.ok=1,.total=1,.at=1}; /* quic-split */
+    l.bg.lanes[BG_QUIC_SITES].result=(struct bg_result){.profile=5,.ok=1,.total=1,.at=1}; /* quic-split */
     assert(queued(&l,&q)==DPI_NFQ_DEFER&&l.modified==1&&l.queue.out_length>sizeof(bytes));
     assert(!l.job&&!l.probes_started&&l.generated==1);
     bg_reset(&l.bg,0);assert(queued(&l,&q)==NF_ACCEPT&&l.modified==1);
@@ -189,6 +189,8 @@ static void cold_quic(void){
     assert(queued(&l,&q)==NF_ACCEPT&&!probe->modification_applied);
     l.bg.packets=0;assert(queued(&l,&q)==DPI_NFQ_DEFER&&probe->modification_applied);
     assert(l.bg.packets==2&&!l.probes.legs[0].modification_applied);
+    l.bg.leg_packets=BG_LEG_PACKET_LIMIT-1;probe->modification_applied=false;
+    assert(queued(&l,&q)==NF_ACCEPT&&!probe->modification_applied&&l.bg.leg_packets==BG_LEG_PACKET_LIMIT);
     dpi_nfq_close(&l.queue);bg_close(&l.bg);dpi_monitor_free(&l.monitor);dpi_picker_free(&l.picker);
 }
 int main(void) {
@@ -204,13 +206,28 @@ int main(void) {
     struct dpi_cache_entry entry={.used=true,.target={.host="unit.example",.family=4,.proto=6,.path_epoch=42},.winner={.id=1},.expires_ms=1000};
     dpi_pick_restore(&l.picker,&entry);l.job=true;l.state_dirty=true;
     l.queue.received=4000000000ULL;l.queue.verdicts=4000000000ULL;l.watch.received=123;l.watch.verdicts=123;l.probes_started=5;
-    request(&l,pair,'I',"4000000000 123 4000000123 5 {\"sites\":{\"name\":null,\"ok\":0,\"total\":0,\"at\":0},\"youtube\":{\"name\":null,\"ok\":0,\"total\":0,\"at\":0},\"quic\":null,\"running\":false,\"phase\":\"disabled\"}\n");
+    const char *empty="4000000000 123 4000000123 5 "
+        "{\"sites\":{\"name\":null,\"ok\":0,\"total\":0,\"direct\":0,\"dead\":0,\"hosts\":0,\"at\":0,\"no_bypass\":false},"
+        "\"youtube\":{\"name\":null,\"ok\":0,\"total\":0,\"direct\":0,\"dead\":0,\"hosts\":0,\"at\":0,\"no_bypass\":false},"
+        "\"cdn\":{\"name\":null,\"ok\":0,\"total\":0,\"direct\":0,\"dead\":0,\"hosts\":0,\"at\":0,\"no_bypass\":false,\"freeze_checked\":false},"
+        "\"quic\":null,\"running\":false,\"phase\":\"disabled\"}\n";
+    request(&l,pair,'I',empty);
+    assert(!bg_init(&l.bg,NULL,NULL,6));l.bg.probes.quic=SSL_CTX_new(TLS_client_method());assert(l.bg.probes.quic);
+    l.bg.lanes[BG_TCP_CDN].result=(struct bg_result){.profile=1,.ok=2,.total=3,.direct=32,.dead=1,.hosts=36,.at=123};
+    l.bg.lanes[BG_QUIC_YOUTUBE].result=(struct bg_result){.direct=32,.hosts=32,.at=123,.no_bypass=true};
+    char line[BG_JSON_CAP+128]={0};
+    assert(write(pair[0],"I",1)==1&&panel_command(&l,pair[1])>0);
+    ssize_t got=read(pair[0],line,sizeof(line)-1);assert(got>0&&line[got-1]=='\n');
+    assert(strstr(line,"4000000000 123 4000000123 5 {\"sites\":"));
+    assert(strstr(line,"\"cdn\":{\"name\":\"fake-md5+split\",\"ok\":2,\"total\":3,\"direct\":32,\"dead\":1,\"hosts\":36,\"at\":123,\"no_bypass\":false,\"freeze_checked\":true}"));
+    assert(strstr(line,"\"quic\":{\"sites\":{")&&strstr(line,"\"name\":\"direct\",\"ok\":0,\"total\":0,\"direct\":32,\"dead\":0,\"hosts\":32,\"at\":123,\"no_bypass\":true"));
+    SSL_CTX_free(l.bg.probes.quic);l.bg.probes.quic=NULL;l.bg.hours=0;
     char dir[]="/tmp/recheck-panel-dir-XXXXXX";assert(mkdtemp(dir));l.state=dir;request(&l,pair,'F',"error\n");assert(dpi_pick_cached(&l.picker,&entry.target,1));
     assert(!rmdir(dir));l.state=path;l.migrations.jobs[0].stage=DPI_MIGRATION_QUERY;request(&l,pair,'F',"busy\n");assert(!access(path,F_OK));
     l.migrations.jobs[0].stage=DPI_MIGRATION_UNUSED;request(&l,pair,'F',"ok\n");
     assert(access(path,F_OK)<0 && errno==ENOENT);assert(!dpi_pick_cached(&l.picker,&entry.target,1));
     assert(!l.job && !l.state_dirty && l.monitor.path_epoch==42 && fcntl(l.queue.fd,F_GETFD)>=0 && fcntl(l.watch.fd,F_GETFD)>=0);
-    request(&l,pair,'I',"4000000000 123 4000000123 5 {\"sites\":{\"name\":null,\"ok\":0,\"total\":0,\"at\":0},\"youtube\":{\"name\":null,\"ok\":0,\"total\":0,\"at\":0},\"quic\":null,\"running\":false,\"phase\":\"disabled\"}\n");request(&l,pair,'F',"ok\n");
+    request(&l,pair,'I',empty);request(&l,pair,'F',"ok\n");
     dpi_monitor_free(&l.monitor);dpi_picker_free(&l.picker);close(l.queue.fd);close(l.watch.fd);close(pair[0]);close(pair[1]);
     puts("live panel counters and checkpoint reset passed");return 0;
 }

@@ -1530,6 +1530,9 @@ int main(int argc,char **argv) {
     for(unsigned i=0;i<resource_count;++i)if(dpi_probe_resource_add(&l.probes,resources[i])){
         fprintf(stderr,"invalid probe resource\n");dpi_probes_close(&l.probes);return 2;}
     if(bg_init(&l.bg,&l.probes,preset_file,l.learn?preset_hours:0)){perror("preset domains");return 2;}
+    l.bg.resolve_bin=getenv("RECHECK_RESOLVE_BIN");
+    l.bg.resolve_spec=getenv("RECHECK_RESOLVE_SPEC");
+    l.bg.resolve_state=getenv("RECHECK_RESOLVE_STATE_DIR");
     if(dpi_raw_open(&l.raw,skip,l.interface)){perror("raw sockets");dpi_probes_close(&l.probes);return 1;}
     if(dpi_nfq_open_ex(&l.queue,(uint16_t)queue,65535,queue_length,!strict)){perror("NFQUEUE");dpi_raw_close(&l.raw);dpi_probes_close(&l.probes);return 1;}
     printf("event=queue-mode mode=%s cache_limit=%" PRIu64 " family_limit=%" PRIu64 " predict_limit=%" PRIu64 "\n",strict?"strict":"fail-open",cache_limit,family_limit,predict_limit);fflush(stdout);

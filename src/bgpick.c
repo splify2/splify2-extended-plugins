@@ -9,6 +9,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <strings.h>
+#include <sys/prctl.h>
 #include <sys/resource.h>
 #include <sys/syscall.h>
 #include <sys/stat.h>
@@ -148,14 +149,88 @@ struct addr {uint8_t family,bytes[16];};
 typedef struct addr resolved_hosts[BG_GROUPS][BG_HOSTS];
 _Static_assert(sizeof(resolved_hosts)<=4096,"resolver reply must fit in Linux PIPE_BUF");
 _Static_assert(BG_HOSTS<=64,"host masks must cover the entire group");
+
+/* Same address pools as steer (src/model/spec.h). Also reject mapped fake IPv4 and zero. */
+static bool unusable_ip(unsigned family,const uint8_t *ip){
+    static const uint8_t fake6[12]={0xfd,0xfe,0xdc,0xba,0x98,0x76};
+    static const uint8_t mapped[12]={0,0,0,0,0,0,0,0,0,0,0xff,0xff};
+    static const uint8_t zero[16];
+    if(family==6){
+        if(!memcmp(ip,fake6,sizeof(fake6)))return true;
+        if(memcmp(ip,mapped,sizeof(mapped)))return !memcmp(ip,zero,16);
+        ip+=12;
+    }
+    return !memcmp(ip,zero,4)||(ip[0]==198&&(ip[1]&0xfe)==18);
+}
+static void resolve_system(const struct bgpick *b,resolved_hosts a){
+    for(unsigned g=0;g<BG_GROUPS;++g)for(unsigned i=0;i<b->group[g].count;++i){
+        struct addrinfo hints={.ai_socktype=SOCK_STREAM},*result;char fqdn[256];
+        snprintf(fqdn,sizeof(fqdn),"%s.",b->group[g].hosts[i]);
+        if(getaddrinfo(fqdn,NULL,&hints,&result))continue;
+        for(struct addrinfo *r=result;r;r=r->ai_next){
+            const void *ip;unsigned family;
+            if(r->ai_family==AF_INET){family=4;ip=&((struct sockaddr_in*)r->ai_addr)->sin_addr;}
+            else if(r->ai_family==AF_INET6){family=6;ip=&((struct sockaddr_in6*)r->ai_addr)->sin6_addr;}
+            else continue;
+            if(unusable_ip(family,ip))continue;
+            a[g][i].family=family;memcpy(a[g][i].bytes,ip,family==4?4:16);break;
+        }
+        freeaddrinfo(result);
+    }
+}
+static void resolve_steer(const struct bgpick *b,resolved_hosts a){
+    const char *argv[BG_GROUPS*BG_HOSTS+9]={b->resolve_bin,"resolve","--timeout","60000"};
+    unsigned n=4;
+    if(b->resolve_spec&&*b->resolve_spec){argv[n++]="--spec";argv[n++]=b->resolve_spec;}
+    if(b->resolve_state&&*b->resolve_state){argv[n++]="--state-dir";argv[n++]=b->resolve_state;}
+    for(unsigned g=0;g<BG_GROUPS;++g)for(unsigned i=0;i<b->group[g].count;++i)argv[n++]=b->group[g].hosts[i];
+    int fd[2];if(pipe2(fd,O_CLOEXEC))return;
+    pid_t parent=getpid(),pid=fork();
+    if(!pid){
+        /* Path reset / alarm kills the resolver; do not leave its DNS client behind. */
+        if(prctl(PR_SET_PDEATHSIG,SIGKILL)||getppid()!=parent)_exit(1);
+        close(3); /* only the resolver may write the fixed binary reply */
+        close(fd[0]);
+        if(dup2(fd[1],STDOUT_FILENO)<0)_exit(1);
+        if(fd[1]!=STDOUT_FILENO)close(fd[1]);
+        execv(b->resolve_bin,(char *const *)argv);
+        _exit(127);
+    }
+    close(fd[1]);if(pid<0){close(fd[0]);return;}
+    FILE *f=fdopen(fd[0],"r");
+    if(f){
+        char line[254+INET6_ADDRSTRLEN+2];
+        while(fgets(line,sizeof(line),f)){
+            char *end=strchr(line,'\n'),*ip=strchr(line,'\t');
+            if(!end)break;
+            if(!ip)continue;
+            *end=0;*ip++=0;
+            struct addr r={0};
+            if(inet_pton(AF_INET,ip,r.bytes)==1)r.family=4;
+            else if(inet_pton(AF_INET6,ip,r.bytes)==1)r.family=6;
+            else continue;
+            if(unusable_ip(r.family,r.bytes))continue;
+            for(unsigned g=0;g<BG_GROUPS;++g)for(unsigned i=0;i<b->group[g].count;++i)
+                if(!strcmp(b->group[g].hosts[i],line)&&(!a[g][i].family||(r.family==4&&a[g][i].family==6)))
+                    a[g][i]=r;
+        }
+        fclose(f);
+    }else close(fd[0]);
+    int status;pid_t done;
+    do {done=waitpid(pid,&status,0);} while(done<0&&errno==EINTR);
+    /* Exit 1 may still return valid addresses for some names. Never retry through libc. */
+    if(done!=pid||!WIFEXITED(status)||WEXITSTATUS(status)>1)memset(a,0,sizeof(resolved_hosts));
+}
+
 /* One bounded pipe write (< PIPE_BUF); no DNS, disk I/O or wait for DNS on the NFQUEUE thread. */
 static int resolve_start(struct bgpick *b,uint32_t epoch){
     for(unsigned g=0;g<BG_GROUPS;++g)for(unsigned i=0;i<b->group[g].count;++i){
         struct dpi_target *t=&b->targets[g][i];*t=(struct dpi_target){.proto=6,.port=443,.path_epoch=epoch};
         strcpy(t->host,b->group[g].hosts[i]);}
     int fd[2];if(pipe2(fd,O_CLOEXEC|O_NONBLOCK))return -1;
-    pid_t pid=fork();if(pid<0){close(fd[0]);close(fd[1]);return -1;}
+    pid_t parent=getpid(),pid=fork();if(pid<0){close(fd[0]);close(fd[1]);return -1;}
     if(!pid){
+        if(prctl(PR_SET_PDEATHSIG,SIGKILL)||getppid()!=parent)_exit(1);
         if(dup2(fd[1],3)<0)_exit(1);
 #ifdef SYS_close_range
         if(syscall(SYS_close_range,4u,~0u,0u)<0)
@@ -163,15 +238,8 @@ static int resolve_start(struct bgpick *b,uint32_t epoch){
         {long max=sysconf(_SC_OPEN_MAX);for(int i=4;i<max;++i)close(i);}
         signal(SIGALRM,SIG_DFL);alarm(BG_DNS_SECONDS);(void)setpriority(PRIO_PROCESS,0,15);
         resolved_hosts a={0};
-        for(unsigned g=0;g<BG_GROUPS;++g)for(unsigned i=0;i<b->group[g].count;++i){
-            struct addrinfo hints={.ai_socktype=SOCK_STREAM},*result;char fqdn[256];
-            snprintf(fqdn,sizeof(fqdn),"%s.",b->targets[g][i].host);
-            if(getaddrinfo(fqdn,NULL,&hints,&result))continue;
-            for(struct addrinfo *r=result;r;r=r->ai_next){struct addr *dst=&a[g][i];
-                if(r->ai_family==AF_INET){dst->family=4;memcpy(dst->bytes,&((struct sockaddr_in*)r->ai_addr)->sin_addr,4);break;}
-                if(r->ai_family==AF_INET6){dst->family=6;memcpy(dst->bytes,&((struct sockaddr_in6*)r->ai_addr)->sin6_addr,16);break;}}
-            freeaddrinfo(result);
-        }
+        if(b->resolve_bin&&*b->resolve_bin)resolve_steer(b,a);
+        else resolve_system(b,a);
         _exit(write(3,a,sizeof(a))==(ssize_t)sizeof(a)?0:1);
     }
     close(fd[1]);b->pipe=fd[0];b->resolver=pid;b->resolving=true;return 0;
@@ -195,14 +263,16 @@ static void advance(struct bgpick *b,bool ok,uint64_t now){
     unsigned g=lane_group[b->lane],n=b->group[g].count;
     struct bg_result *best=&b->pending[b->lane];
     const uint64_t bit=UINT64_C(1)<<b->h;
+    bool resolved=b->targets[g][b->h].family!=0;
     if(!b->profile){
-        if(ok)++best->direct;
-        else if(b->targets[g][b->h].family)b->candidates|=bit;
+        if(!resolved)++best->unresolved;
+        else if(ok)++best->direct;
+        else b->candidates|=bit;
     }else if(ok){
         b->covered|=bit;
         ++b->score;
     }
-    b->pace=now+BG_PACE_MS;
+    if(resolved)b->pace=now+BG_PACE_MS;
     do { ++b->h; } while(b->profile&&b->h<n&&!(b->candidates&(UINT64_C(1)<<b->h)));
     if(b->h<n)return;
     if(b->score>best->ok){best->profile=b->profile;best->ok=b->score;}
@@ -214,12 +284,12 @@ static void advance(struct bgpick *b,bool ok,uint64_t now){
         while(!(b->candidates&(UINT64_C(1)<<b->h)))++b->h;
         return;
     }
-    best->hosts=n;
+    best->hosts=n-best->unresolved;
     best->total=(unsigned)__builtin_popcountll(b->covered);
-    best->dead=n-best->direct-best->total;
+    best->dead=best->hosts-best->direct-best->total;
     /* A strong baseline with no demonstrated benefit; one dead endpoint
-     * is tolerable only when at least 90% of the full group worked directly. */
-    best->no_bypass=!best->total&&best->dead<=1&&10*best->direct>=9*n;
+     * is tolerable only when at least 90% of the tested hosts worked directly. */
+    best->no_bypass=best->hosts&&!best->total&&best->dead<=1&&10*best->direct>=9*best->hosts;
     b->candidates=b->covered=0;
     b->profile=0;
     unsigned lanes=b->probes.quic?BG_LANES:BG_GROUPS;
@@ -249,7 +319,7 @@ void bg_tick(struct bgpick *b,uint64_t now,uint32_t epoch,const char *iface,uint
     if(now>=b->end||b->packets>=BG_PACKET_LIMIT){end_round(b,now);return;}
     if(b->resolving){resolved_hosts a;ssize_t n=read(b->pipe,a,sizeof(a));
         if(n<0&&(errno==EAGAIN||errno==EINTR))return;
-        if(n!=sizeof(a)){end_round(b,now);return;}
+        if(n!=sizeof(a))memset(a,0,sizeof(a)); /* Child failed or hit its alarm: no DNS evidence. */
         close(b->pipe);b->pipe=-1;b->resolving=false;
         for(unsigned g=0;g<BG_GROUPS;++g)for(unsigned i=0;i<b->group[g].count;++i){b->targets[g][i].family=a[g][i].family;memcpy(b->targets[g][i].address,a[g][i].bytes,16);}
     }
@@ -257,12 +327,13 @@ void bg_tick(struct bgpick *b,uint64_t now,uint32_t epoch,const char *iface,uint
     if(busy){if(p->stage!=DPI_PROBE_UNUSED){dpi_probe_cancel(&b->probes,0);b->pace=now+BG_PACE_MS;}return;}
     if(p->stage!=DPI_PROBE_UNUSED){dpi_probe_step(&b->probes,0,events,now,sample_result,b);return;}
     if(now<b->pace)return;
+    if(!b->targets[lane_group[b->lane]][b->h].family){advance(b,false,now);return;}
     if(b->attempts>=BG_ATTEMPT_LIMIT){end_round(b,now);return;}
     ++b->attempts;b->leg_packets=0;
     b->probes.sample_body_limit=b->lane==BG_TCP_CDN?BG_CDN_BYTES:0;
     struct dpi_leg leg={.target=b->targets[lane_group[b->lane]][b->h],.recipe=catalog[b->lane][b->profile]->recipe,.deadline_ms=now+BG_PROBE_MS};
     if(b->lane>=BG_GROUPS){leg.target.proto=17;leg.target.variant=1;}
-    if(!leg.target.family||!dpi_recipe_target_allowed(&leg.recipe,&leg.target)||dpi_probe_start(&b->probes,&leg,iface,mark)<0)advance(b,false,now);
+    if(!dpi_recipe_target_allowed(&leg.recipe,&leg.target)||dpi_probe_start(&b->probes,&leg,iface,mark)<0)advance(b,false,now);
     else ++b->started;
 }
 const struct dpi_recipe *bg_default(const struct bgpick *b,const struct dpi_target *t,unsigned *group){
@@ -292,14 +363,14 @@ static void result_json(const struct bgpick *b,unsigned lane,char *dst,size_t ca
     const struct bg_result *r=&b->lanes[lane].result;
     char name[40]="null";
     if(r->ok||r->no_bypass)snprintf(name,sizeof(name),"\"%s\"",catalog[lane][r->profile]->name);
-    snprintf(dst,cap,"{\"name\":%s,\"ok\":%u,\"total\":%u,\"direct\":%u,\"dead\":%u,\"hosts\":%u,\"at\":%" PRIu64
-        ",\"no_bypass\":%s%s}",name,r->ok,r->total,r->direct,r->dead,r->hosts,r->at,r->no_bypass?"true":"false",
+    snprintf(dst,cap,"{\"name\":%s,\"ok\":%u,\"total\":%u,\"direct\":%u,\"dead\":%u,\"hosts\":%u,\"unresolved\":%u,\"at\":%" PRIu64
+        ",\"no_bypass\":%s%s}",name,r->ok,r->total,r->direct,r->dead,r->hosts,r->unresolved,r->at,r->no_bypass?"true":"false",
         lane!=BG_TCP_CDN?"":r->at?",\"freeze_checked\":true":",\"freeze_checked\":false");
 }
 int bg_json(const struct bgpick *b,char *dst,size_t cap){
     const char *phase=!b->hours?"disabled":!b->running?"idle":b->resolving?"dns":
         lane_names[b->lane];
-    char r[BG_LANES][176],q[384]="null";
+    char r[BG_LANES][208],q[448]="null";
     for(unsigned i=0;i<BG_LANES;++i)result_json(b,i,r[i],sizeof(r[i]));
     if(b->probes.quic)snprintf(q,sizeof(q),"{\"sites\":%s,\"youtube\":%s}",r[BG_QUIC_SITES],r[BG_QUIC_YOUTUBE]);
     return snprintf(dst,cap,"{\"sites\":%s,\"youtube\":%s,\"cdn\":%s,\"quic\":%s,\"running\":%s,\"phase\":\"%s\"}",

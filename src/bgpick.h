@@ -14,9 +14,9 @@ enum bg_lane_id { BG_TCP_SITES, BG_TCP_YOUTUBE, BG_TCP_CDN, BG_QUIC_SITES, BG_QU
 #define BG_LEG_PACKET_LIMIT 64u /* NFQUEUE prefix and generated packets, not wire traffic */
 #define BG_PACKET_LIMIT (BG_ATTEMPT_LIMIT * BG_LEG_PACKET_LIMIT)
 #define BG_COOLDOWN 900000u
-#define BG_JSON_CAP 1024u
+#define BG_JSON_CAP 1280u
 #define BG_CDN_BYTES (24u * 1024u)
-struct bg_result { unsigned profile,ok,total,direct,dead,hosts; uint64_t at; bool no_bypass; };
+struct bg_result { unsigned profile,ok,total,direct,dead,hosts,unresolved; uint64_t at; bool no_bypass; };
 struct bg_group {
     char hosts[BG_HOSTS][254]; unsigned count; bool custom;
 };
@@ -34,6 +34,7 @@ struct bgpick {
     uint64_t candidates,covered; /* host masks for the current lane */
     unsigned hours,lane,h,profile,score,packets,leg_packets,attempts;
     uint64_t due,earliest,end,pace,started;
+    const char *resolve_bin,*resolve_spec,*resolve_state;
     pid_t resolver; int pipe;
     bool running,resolving;
 };

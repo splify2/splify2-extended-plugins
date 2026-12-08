@@ -207,20 +207,20 @@ int main(void) {
     dpi_pick_restore(&l.picker,&entry);l.job=true;l.state_dirty=true;
     l.queue.received=4000000000ULL;l.queue.verdicts=4000000000ULL;l.watch.received=123;l.watch.verdicts=123;l.probes_started=5;
     const char *empty="4000000000 123 4000000123 5 "
-        "{\"sites\":{\"name\":null,\"ok\":0,\"total\":0,\"direct\":0,\"dead\":0,\"hosts\":0,\"at\":0,\"no_bypass\":false},"
-        "\"youtube\":{\"name\":null,\"ok\":0,\"total\":0,\"direct\":0,\"dead\":0,\"hosts\":0,\"at\":0,\"no_bypass\":false},"
-        "\"cdn\":{\"name\":null,\"ok\":0,\"total\":0,\"direct\":0,\"dead\":0,\"hosts\":0,\"at\":0,\"no_bypass\":false,\"freeze_checked\":false},"
+        "{\"sites\":{\"name\":null,\"ok\":0,\"total\":0,\"direct\":0,\"dead\":0,\"hosts\":0,\"unresolved\":0,\"at\":0,\"no_bypass\":false},"
+        "\"youtube\":{\"name\":null,\"ok\":0,\"total\":0,\"direct\":0,\"dead\":0,\"hosts\":0,\"unresolved\":0,\"at\":0,\"no_bypass\":false},"
+        "\"cdn\":{\"name\":null,\"ok\":0,\"total\":0,\"direct\":0,\"dead\":0,\"hosts\":0,\"unresolved\":0,\"at\":0,\"no_bypass\":false,\"freeze_checked\":false},"
         "\"quic\":null,\"running\":false,\"phase\":\"disabled\"}\n";
     request(&l,pair,'I',empty);
     assert(!bg_init(&l.bg,NULL,NULL,6));l.bg.probes.quic=SSL_CTX_new(TLS_client_method());assert(l.bg.probes.quic);
-    l.bg.lanes[BG_TCP_CDN].result=(struct bg_result){.profile=1,.ok=2,.total=3,.direct=32,.dead=1,.hosts=36,.at=123};
+    l.bg.lanes[BG_TCP_CDN].result=(struct bg_result){.profile=1,.ok=2,.total=3,.direct=30,.dead=1,.hosts=34,.unresolved=2,.at=123};
     l.bg.lanes[BG_QUIC_YOUTUBE].result=(struct bg_result){.direct=32,.hosts=32,.at=123,.no_bypass=true};
     char line[BG_JSON_CAP+128]={0};
     assert(write(pair[0],"I",1)==1&&panel_command(&l,pair[1])>0);
     ssize_t got=read(pair[0],line,sizeof(line)-1);assert(got>0&&line[got-1]=='\n');
     assert(strstr(line,"4000000000 123 4000000123 5 {\"sites\":"));
-    assert(strstr(line,"\"cdn\":{\"name\":\"fake-md5+split\",\"ok\":2,\"total\":3,\"direct\":32,\"dead\":1,\"hosts\":36,\"at\":123,\"no_bypass\":false,\"freeze_checked\":true}"));
-    assert(strstr(line,"\"quic\":{\"sites\":{")&&strstr(line,"\"name\":\"direct\",\"ok\":0,\"total\":0,\"direct\":32,\"dead\":0,\"hosts\":32,\"at\":123,\"no_bypass\":true"));
+    assert(strstr(line,"\"cdn\":{\"name\":\"fake-md5+split\",\"ok\":2,\"total\":3,\"direct\":30,\"dead\":1,\"hosts\":34,\"unresolved\":2,\"at\":123,\"no_bypass\":false,\"freeze_checked\":true}"));
+    assert(strstr(line,"\"quic\":{\"sites\":{")&&strstr(line,"\"name\":\"direct\",\"ok\":0,\"total\":0,\"direct\":32,\"dead\":0,\"hosts\":32,\"unresolved\":0,\"at\":123,\"no_bypass\":true"));
     SSL_CTX_free(l.bg.probes.quic);l.bg.probes.quic=NULL;l.bg.hours=0;
     char dir[]="/tmp/recheck-panel-dir-XXXXXX";assert(mkdtemp(dir));l.state=dir;request(&l,pair,'F',"error\n");assert(dpi_pick_cached(&l.picker,&entry.target,1));
     assert(!rmdir(dir));l.state=path;l.migrations.jobs[0].stage=DPI_MIGRATION_QUERY;request(&l,pair,'F',"busy\n");assert(!access(path,F_OK));

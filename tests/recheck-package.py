@@ -18,6 +18,6 @@ with tarfile.open(archive, 'r:gz') as package:
     for path in ('bin/adapter', 'bin/steer-dpi-live', 'scripts/postinst'):
         entry = package.getmember(path)
         assert entry.isfile() and entry.mode & 0o111, path
-    assert {'NOTICE', 'licenses/adapter-GPL-3.0.txt', 'licenses/go-BSD.txt'} <= set(package.getnames())
+    assert {'NOTICE', 'licenses/adapter-GPL-3.0.txt', 'licenses/go-BSD.txt', 'licenses/preset-domains-NOTICE.txt', 'licenses/preset-domains-Apache-2.0.txt'} <= set(package.getnames())
     assert not any(n.split('/')[0] in {'ui-src', 'rpc', 'nft'} for n in package.getnames())
 print(f'{archive}: манифест, обработчик очереди, команды панели и файлы проверены')

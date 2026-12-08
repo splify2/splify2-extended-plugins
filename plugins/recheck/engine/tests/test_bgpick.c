@@ -1,95 +1,179 @@
 /* Exercise production scoring/scheduling without DNS, root or external sites. */
-#include "../src/bgpick.c"
+#define _GNU_SOURCE
+#include "../src/bgpick.h"
 #include <assert.h>
 #include <stdlib.h>
+static int fake_start(struct dpi_probes *,const struct dpi_leg *,const char *,uint32_t);
+static void fake_step(struct dpi_probes *,unsigned,short,uint64_t,dpi_probe_fn,void *);
+#define dpi_probe_start fake_start
+#define dpi_probe_step fake_step
+#include "../src/bgpick.c"
+#undef dpi_probe_start
+#undef dpi_probe_step
 
 static void configure(struct bgpick *b,const char *text,bool valid){
     char path[]="/tmp/bgpick-config-XXXXXX";int fd=mkstemp(path);assert(fd>=0);
     assert(write(fd,text,strlen(text))==(ssize_t)strlen(text));close(fd);
     assert((bg_init(b,NULL,path,6)==0)==valid);unlink(path);
 }
-static void sweep(struct bgpick *b,bool all_fail){
-    b->running=true;b->lane=b->h=b->profile=b->score=0;memset(b->pending,0,sizeof(b->pending));
-    while(b->running){struct dpi_leg leg={.recipe=catalog[b->lane][b->profile]->recipe};
-        struct dpi_probe_result r={.status=200,.exchange_ok=true,.certificate_ok=true,.modification_applied=true};
-        /* sites: control fails; both splits pass. youtube: only control passes.
-         * Completed application exchange without actual modification must lose. */
-        if(!b->lane&&!b->profile)r.status=451;
-        if(b->lane==1)r.modification_applied=false;
-        if(b->lane>=2 && leg.recipe.id!=(b->lane==2?102u:103u))r.exchange_ok=false;
-        if(all_fail)r.certificate_ok=false;
-        unsigned old=b->h;sample_result(b,&leg,&r,false,500);assert(old==b->h);
-        sample_result(b,&leg,&r,true,501);
+static void arm(struct bgpick *b){
+    b->running=true;b->lane=b->h=b->profile=b->score=b->attempts=b->packets=0;
+    b->candidates=b->covered=0;memset(b->pending,0,sizeof(b->pending));
+    for(unsigned g=0;g<BG_GROUPS;++g)for(unsigned h=0;h<b->group[g].count;++h){
+        struct dpi_target *t=&b->targets[g][h];*t=(struct dpi_target){.proto=6,.family=4,.port=443,.path_epoch=b->epoch};
+        strcpy(t->host,b->group[g].hosts[h]);
     }
 }
-static void pruning(void){
-    static struct bgpick b;
-    assert(!bg_init(&b,NULL,NULL,6));b.running=true;
-    /* Three hosts: 2/3 for direct; a miss immediately eliminates the next
-     * profile (even 2/3 would lose the tie). A still viable 3/3 must finish. */
-    advance(&b,true,1);advance(&b,false,2);advance(&b,true,3);
-    assert(b.profile==1&&b.pending[0].ok==2);
-    advance(&b,false,4);assert(b.profile==2&&!b.h);
-    advance(&b,true,5);advance(&b,true,6);assert(b.profile==2&&b.h==2);
-    advance(&b,true,7);assert(b.lane==1&&b.pending[0].ok==3&&!b.lanes[0].result.at);
-    for(int i=0;i<3;++i)advance(&b,true,8+i);
-    assert(!b.running&&b.lanes[0].result.profile==2&&!b.lanes[2].result.at);
-    assert(!b.lanes[1].result.profile&&b.lanes[1].result.ok==3);
-    bg_tick(&b,20,1,NULL,0,true,0);assert(!b.running&&!b.lanes[0].result.at);
-    bg_close(&b);
+static struct dpi_probe_result reply(void){
+    return (struct dpi_probe_result){.status=200,.exchange_ok=true,.certificate_ok=true,.modification_applied=true,.body_complete=true};
 }
-static void domains(void){
+static void test_reply(struct bgpick *b,struct dpi_probe_result r){
+    struct dpi_leg leg={.recipe=catalog[b->lane][b->profile]->recipe};
+    unsigned lane=b->lane,host=b->h,profile=b->profile;
+    sample_result(b,&leg,&r,false,500);assert(lane==b->lane&&host==b->h&&profile==b->profile);
+    sample_result(b,&leg,&r,true,501);
+}
+static void scoring(void){
     static struct bgpick b;
-    assert(!bg_init(&b,NULL,NULL,6));
-    struct dpi_target t={.host="r1.googlevideo.com",.port=443,.proto=6};unsigned lane;
-    b.lanes[1].result=(struct bg_result){.profile=4,.ok=1,.total=3};
-    assert(bg_default(&b,&t,&lane)->id==DPI_YV_ENDHOST);
-    strcpy(t.host,"youtube.com");assert(!bg_default(&b,&t,&lane));
-    bg_close(&b);
+    assert(!bg_init(&b,NULL,NULL,6));b.probes.quic=SSL_CTX_new(TLS_client_method());assert(b.probes.quic);
+    arm(&b);unsigned visits[BG_LANES][BG_PROFILES+1][BG_HOSTS]={0};
+    while(b.running){
+        unsigned lane=b.lane,h=b.h,p=b.profile;
+        assert(!visits[lane][p][h]++&&!b.lanes[BG_TCP_SITES].result.at);
+        struct dpi_probe_result r=reply();
+        if(lane==BG_TCP_SITES){
+            /* 14 controls; recipe 1 opens two, a late losing recipe adds a
+             * third; one remains dead, even though its unmodified GET works. */
+            if(!p)r.status=h<=3?451:200;
+            else {assert(h<=3);r.exchange_ok=(p==1&&h<=1)||(p==11&&h==2)||h==3;r.modification_applied=h!=3;}
+        }else if(lane==BG_TCP_CDN){
+            if(h==0&&!p){r.unique_bytes=18*1024;r.body_complete=false;r.exchange_ok=false;r.failure=DPI_PROBE_FAILURE_TIMEOUT;}
+            if(h==0&&p){r.unique_bytes=BG_CDN_BYTES;r.body_complete=false;} /* threshold, no EOF */
+            /* Every other CDN host has a valid short complete response. */
+        }else if(lane==BG_QUIC_SITES){
+            if(!p)r.exchange_ok=false;
+        }else assert(!p); /* Every YouTube host worked directly. */
+        test_reply(&b,r);
+    }
+    const struct bg_result *r=&b.lanes[BG_TCP_SITES].result;
+    assert(r->at&&r->profile==1&&r->ok==2&&r->total==3&&r->direct==14&&r->dead==1&&r->hosts==18&&!r->no_bypass);
+    r=&b.lanes[BG_TCP_CDN].result;
+    assert(r->profile==1&&r->ok==1&&r->total==1&&r->direct==35&&!r->dead&&r->hosts==36&&!r->no_bypass);
+    r=&b.lanes[BG_TCP_YOUTUBE].result;
+    assert(r->direct==32&&r->hosts==32&&!r->total&&!r->ok&&!r->dead&&r->no_bypass);
+    assert(b.lanes[BG_QUIC_SITES].result.ok==18&&b.lanes[BG_QUIC_YOUTUBE].result.direct==32);
+    for(unsigned lane=0;lane<BG_LANES;++lane)
+        for(unsigned h=0;h<b.group[lane_group[lane]].count;++h)assert(visits[lane][0][h]==1);
+    assert(!visits[BG_TCP_CDN][2][0]&&!visits[BG_QUIC_SITES][2][0]); /* perfect winner */
+    char json[BG_JSON_CAP];assert(bg_json(&b,json,sizeof(json))<(int)sizeof(json));
+    assert(strstr(json,"\"cdn\":{\"name\":\"fake-md5+split\",\"ok\":1,\"total\":1,\"direct\":35,\"dead\":0,\"hosts\":36"));
+    assert(strstr(json,"\"freeze_checked\":true")&&strstr(json,"\"quic\":{\"sites\":"));
+    struct dpi_target t={.host="HYPERION-CS.GITHUB.IO.",.port=443,.proto=6};unsigned lane;
+    assert(bg_default(&b,&t,&lane)->id==5&&lane==BG_TCP_CDN);
+    t.proto=17;t.variant=1;assert(bg_default(&b,&t,&lane)->id==101&&lane==BG_QUIC_SITES);
+    t.variant=2;assert(!bg_default(&b,&t,&lane));t.proto=6;
+    strcpy(t.host,"x.hyperion-cs.github.io");assert(bg_default(&b,&t,&lane)->id==5&&lane==BG_TCP_SITES);
+    strcpy(t.host,"r1.GOOGLEVIDEO.com.");assert(!bg_default(&b,&t,&lane)->count&&lane==BG_TCP_YOUTUBE);
+    strcpy(t.host,"youtube.com.example");assert(bg_default(&b,&t,&lane)->id==5&&lane==BG_TCP_SITES);
+    t.port=8443;assert(!bg_default(&b,&t,&lane));t.port=443;t.path_epoch=9;assert(!bg_default(&b,&t,&lane));
+    b.due=21600000;b.earliest=900000;
+    for(int i=0;i<20;++i)bg_health(&b,BG_TCP_YOUTUBE,1,false,1000);
+    assert(b.lanes[BG_TCP_YOUTUBE].observations==1&&b.due==21600000);
+    for(int i=2;i<=4;++i)bg_health(&b,BG_TCP_YOUTUBE,(uint64_t)i,true,1000);
+    assert(b.due==900000);
+    bg_tick(&b,2000,1,NULL,0,true,0);assert(!b.running&&!b.lanes[BG_TCP_SITES].result.at);
+    bg_close(&b);SSL_CTX_free(b.probes.quic);
+}
+static void threshold(void){
+    static struct bgpick b;
+    const struct {unsigned n,n_direct;bool bypassable,no_bypass;} cases[]={
+        {3,1,false,false},{9,8,false,false},{10,9,false,true},{20,18,false,false},
+        {40,40,false,true},{10,9,true,false},{3,0,false,false}
+    };
+    for(unsigned i=0;i<sizeof(cases)/sizeof(*cases);++i){
+        assert(!bg_init(&b,NULL,NULL,6));b.group[BG_SITES].count=cases[i].n;arm(&b);
+        while(b.lane==BG_TCP_SITES){
+            struct dpi_probe_result r=reply();
+            r.exchange_ok=b.profile?cases[i].bypassable:b.h<cases[i].n_direct;
+            test_reply(&b,r);
+        }
+        const struct bg_result *r=&b.pending[BG_TCP_SITES];unsigned y=cases[i].bypassable;
+        assert(r->direct==cases[i].n_direct&&r->ok==y&&r->total==y&&r->no_bypass==cases[i].no_bypass);
+        assert(r->dead+r->direct+r->total==r->hosts&&r->hosts==cases[i].n);
+        bg_close(&b);
+    }
+}
+static int fake_start(struct dpi_probes *ps,const struct dpi_leg *leg,const char *iface,uint32_t mark){
+    (void)iface;(void)mark;assert(ps->legs[0].stage==DPI_PROBE_UNUSED);
+    assert(leg->target.family==4&&leg->target.host[0]);
+    ps->legs[0].stage=DPI_PROBE_READ;ps->legs[0].leg=*leg;
+    return 0;
+}
+static void fake_step(struct dpi_probes *ps,unsigned i,short events,uint64_t now,dpi_probe_fn fn,void *ctx){
+    (void)events;if(now<ps->legs[i].leg.deadline_ms)return;
+    struct dpi_leg leg=ps->legs[i].leg;dpi_probe_cancel(ps,i);
+    const struct dpi_probe_result r={.failure=DPI_PROBE_FAILURE_TIMEOUT};fn(ctx,&leg,&r,true,now);
+}
+static void worst_case(bool custom){
+    static struct bgpick b;assert(!bg_init(&b,NULL,NULL,6));
+    b.probes.quic=SSL_CTX_new(TLS_client_method());assert(b.probes.quic);
+    if(custom)for(unsigned g=0;g<BG_GROUPS;++g){
+        for(unsigned i=0;i<BG_HOSTS;++i)snprintf(b.group[g].hosts[i],254,"host%u.%s",i,g==BG_YOUTUBE?"googlevideo.com":"test");
+        b.group[g].count=BG_HOSTS;
+    }
+    arm(&b);int fd[2];assert(!pipe(fd));resolved_hosts a={0};
+    for(unsigned g=0;g<BG_GROUPS;++g)for(unsigned i=0;i<b.group[g].count;++i)a[g][i].family=4;
+    assert(write(fd[1],a,sizeof(a))==sizeof(a));close(fd[1]);
+    b.pipe=fd[0];b.resolving=true;b.end=BG_ROUND_MS;b.due=6*3600000u;
+    uint64_t now=1000u*BG_DNS_SECONDS;
+    unsigned slots=0,probes=0; /* scoped YouTube recipes can reject a target without network I/O */
+    while(b.running){
+        unsigned lane=b.lane,g=lane_group[lane],h=b.h,p=b.profile;
+        assert(now<b.end&&slots<BG_ATTEMPT_LIMIT);
+        struct dpi_target target=b.targets[g][h];
+        if(lane>=BG_GROUPS){target.proto=17;target.variant=1;}
+        bool applicable=dpi_recipe_target_allowed(&catalog[lane][p]->recipe,&target);
+        bg_tick(&b,now,0,NULL,0,false,0);
+        assert(b.attempts==++slots);
+        assert(b.probes.sample_body_limit==(lane==BG_TCP_CDN?BG_CDN_BYTES:0));
+        if(applicable){
+            ++probes;assert(b.probes.legs[0].leg.target.proto==(lane<BG_GROUPS?6:17));
+            assert(b.probes.legs[0].leg.target.variant==(lane<BG_GROUPS?0:1));
+            b.packets+=BG_LEG_PACKET_LIMIT;assert(b.packets<BG_PACKET_LIMIT);
+            bg_tick(&b,now+BG_PROBE_MS-1,0,NULL,0,false,0);
+            assert(b.h==h&&b.profile==p);
+            now+=BG_PROBE_MS+20;bg_tick(&b,now,0,NULL,0,false,0);
+        }
+        uint64_t pace=now+BG_PACE_MS;
+        if(b.running){bg_tick(&b,pace-1,0,NULL,0,false,0);assert(b.attempts==slots);}
+        now=pace+20;
+    }
+    assert(slots==(custom?2080u:1446u)&&probes==(custom?2080u:1386u)&&b.started==probes);
+    assert(1000u*BG_DNS_SECONDS+slots*(BG_PROBE_MS+BG_PACE_MS+40u)<BG_ROUND_MS);
+    assert(BG_COOLDOWN<=b.due&&b.earliest>=now-BG_PACE_MS-20+BG_COOLDOWN);
+    for(unsigned lane=0;lane<BG_LANES;++lane){const struct bg_result *r=&b.lanes[lane].result;
+        assert(r->at&&r->dead==r->hosts&&r->hosts==b.group[lane_group[lane]].count&&!r->total&&!r->direct&&!r->no_bypass);}
+    uint64_t at=b.lanes[BG_TCP_SITES].result.at;
+    arm(&b);b.end=now;bg_tick(&b,now,0,NULL,0,false,0);assert(!b.running&&b.lanes[BG_TCP_SITES].result.at==at);
+    arm(&b);b.end=now+1000;b.packets=BG_PACKET_LIMIT;bg_tick(&b,now,0,NULL,0,false,0);assert(!b.running);
+    arm(&b);b.attempts=BG_ATTEMPT_LIMIT;bg_tick(&b,now,0,NULL,0,false,0);assert(!b.running);
+    bg_close(&b);SSL_CTX_free(b.probes.quic);
 }
 int main(void){
-    pruning();domains();
     static struct bgpick b;
+    assert(!bg_init(&b,NULL,NULL,6));assert(b.group[BG_SITES].count==18&&b.group[BG_CDN].count==36&&b.group[BG_YOUTUBE].count==32);
     configure(&b,"sites https://secret.example/a?b=c\n",false);
     configure(&b,"youtube xx..test\n",false);configure(&b,"sites 127.0.0.1\n",false);
-    configure(&b,"sites a.test\nsites a.test\n",false);
-    configure(&b,"# test\nsites a.test\nsites b.test\nyoutube media.test",true);
-    assert(b.group[0].count==2&&b.group[1].count==1);
-    b.probes.quic=SSL_CTX_new(TLS_client_method());assert(b.probes.quic); /* capability only: no socket */
-    b.epoch=1;
-    struct dpi_target t={.host="r1.GOOGLEVIDEO.com.",.proto=6,.port=443,.path_epoch=1};unsigned g;
-    assert(!bg_default(&b,&t,&g));sweep(&b,false);
-    assert(b.lanes[0].result.ok==2&&b.lanes[0].result.total==2&&b.lanes[0].result.profile==1);
-    assert(b.lanes[1].result.ok==1&&b.lanes[1].result.total==1&&b.lanes[1].result.profile==0);
-    assert(!bg_default(&b,&t,&g)->count&&g==1);strcpy(t.host,"foo.media.test");assert(!bg_default(&b,&t,&g)->count&&g==1);
-    strcpy(t.host,"notmedia.test");assert(bg_default(&b,&t,&g)->id==5&&g==0);
-    strcpy(t.host,"youtube.com.example");assert(bg_default(&b,&t,&g)->id==5&&g==0);
-    t.proto=17;assert(!bg_default(&b,&t,&g));t.variant=1;
-    assert(bg_default(&b,&t,&g)->id==102&&g==2);strcpy(t.host,"foo.media.test");assert(bg_default(&b,&t,&g)->id==103&&g==3);
-    t.variant=2;assert(!bg_default(&b,&t,&g));t.proto=6;t.path_epoch=9;assert(!bg_default(&b,&t,&g));t.path_epoch=1;t.port=8443;assert(!bg_default(&b,&t,&g));
-    b.earliest=900001;b.due=21600001;
-    for(int i=0;i<20;++i)bg_health(&b,0,1,false,1000);
-    assert(b.lanes[0].observations==1&&b.due==21600001);
-    for(int i=2;i<=4;++i)bg_health(&b,0,(uint64_t)i,true,1000);
-    assert(b.due==b.earliest);
-    /* Neither interrupted samples nor an old epoch publish a partial winner. */
-    b.running=true;b.end=600;bg_tick(&b,600,1,NULL,123,false,0);
-    assert(!b.running&&b.lanes[0].result.profile==1);
-    b.running=true;b.end=2000;b.packets=BG_PACKET_LIMIT;bg_tick(&b,700,1,NULL,123,false,0);assert(!b.running);
-    b.running=true;b.packets=0;b.attempts=BG_ATTEMPT_LIMIT;bg_tick(&b,1000,1,NULL,123,false,0);
-    assert(!b.running&&b.lanes[0].result.profile==1);
-    sweep(&b,true);assert(!b.lanes[0].result.ok&&b.lanes[0].result.total==2);
-    char json[640];assert(bg_json(&b,json,sizeof(json))<(int)sizeof(json));assert(strstr(json,"\"quic\":{\"sites\":"));assert(strstr(json,"\"name\":null,\"ok\":0,\"total\":2"));
-    bg_reset(&b,3000);assert(!b.lanes[0].result.at&&b.due==900001);
-    bg_tick(&b,900000,2,NULL,123,false,0);assert(!b.running);
-    bg_tick(&b,900001,2,NULL,123,true,0);assert(!b.running);
-    /* Read the resolver pipe using a synthetic reply. Invalid addresses fail
-     * equally for all candidates; no socket is opened. */
-    int fd[2];assert(!pipe(fd));struct addr addresses[2][BG_SAMPLE]={0};
-    assert(write(fd[1],addresses,sizeof(addresses))==sizeof(addresses));close(fd[1]);
-    b.pipe=fd[0];b.running=b.resolving=true;b.end=100000;b.lane=b.h=b.profile=b.score=b.packets=b.pace=b.attempts=0;memset(b.pending,0,sizeof(b.pending));
-    bg_tick(&b,800,2,NULL,123,false,0);assert(!b.resolving&&b.h==1&&!b.targets[0][0].family);
-    for(unsigned i=1;b.running;++i){assert(i<BG_ATTEMPT_LIMIT);bg_tick(&b,800+200*i,2,NULL,123,false,0);}
-    assert(b.attempts==59 && b.lanes[3].result.at); /* 12x2 + 13 + 7x2 + 8 shapes x hosts */
-    bg_close(&b);SSL_CTX_free(b.probes.quic);puts("bgpick: independent winners, control/ties, zero evidence, suffix scope, config, cooldown, DNS and budgets passed");
+    configure(&b,"cdn a.test\ncdn a.test\n",false);configure(&b,"unknown a.test\n",false);
+    configure(&b,"# test\ncdn a.test\ncdn b.test\nyoutube media.test",true);
+    assert(b.group[BG_SITES].count==18&&b.group[BG_CDN].count==2&&b.group[BG_YOUTUBE].count==1);
+    /* Resolver returned no address for host 0, but did for host 1. Only
+     * the latter can have a recipe attempt. Reject a sub-24 KiB prefix. */
+    arm(&b);b.lane=BG_TCP_CDN;b.targets[BG_CDN][0].family=0;
+    test_reply(&b,(struct dpi_probe_result){0});
+    struct dpi_probe_result r=reply();r.body_complete=false;r.unique_bytes=BG_CDN_BYTES-1;test_reply(&b,r);
+    assert(b.profile==1&&b.h==1);r.unique_bytes=BG_CDN_BYTES;test_reply(&b,r);
+    assert(!b.running&&b.lanes[BG_TCP_CDN].result.dead==1&&b.lanes[BG_TCP_CDN].result.ok==1);
+    scoring();threshold();worst_case(false);worst_case(true);
+    puts("bgpick: full sets, control/union/dead, no-bypass threshold, freeze and worst-case budgets passed");
 }

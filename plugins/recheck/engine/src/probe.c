@@ -147,7 +147,8 @@ int dpi_probe_start(struct dpi_probes *ps,const struct dpi_leg *leg,const char *
         char authority[272];
         if(leg->target.port==443)snprintf(authority,sizeof(authority),"%s",leg->target.host);
         else snprintf(authority,sizeof(authority),"%s:%u",leg->target.host,leg->target.port);
-        int n=snprintf(p->request,sizeof(p->request),"GET %s HTTP/1.1\r\nHost: %s\r\nRange: bytes=0-65535\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n",path,authority);
+        const char *range=ps->sample&&ps->sample_body_limit?"":"Range: bytes=0-65535\r\n";
+        int n=snprintf(p->request,sizeof(p->request),"GET %s HTTP/1.1\r\nHost: %s\r\n%sAccept-Encoding: identity\r\nConnection: close\r\n\r\n",path,authority,range);
         if(n<0||(unsigned)n>=sizeof(p->request))goto fail;
         p->request_length=(size_t)n;
     }
@@ -370,6 +371,7 @@ void dpi_probe_step(struct dpi_probes *ps,unsigned i,short revents,uint64_t now,
     if(p->leg.target.proto==17){quic_step(ps,i,now,fn,ctx);return;}
 #endif
     if(!(revents&(POLLIN|POLLOUT|POLLHUP))&&!SSL_has_pending(p->tls))return;
+    const unsigned sample_cap=ps->sample_body_limit?ps->sample_body_limit:65536;
     /* At most eight operations per turn: no busy loop or starvation of NFQUEUE. */
     for(unsigned operations=0;operations<8;++operations){
         if(p->stage==DPI_PROBE_CONNECT){int error=0;socklen_t len=sizeof(error);
@@ -392,7 +394,7 @@ void dpi_probe_step(struct dpi_probes *ps,unsigned i,short revents,uint64_t now,
             p->request_sent+=(size_t)r;if(p->request_sent<p->request_length)continue;p->stage=DPI_PROBE_READ;p->events=POLLIN;if(ps->sample)p->last_body_ms=now;
         }
         if(p->stage==DPI_PROBE_READ){uint8_t buffer[2048];size_t want=sizeof(buffer);
-            if(ps->sample&&65536-p->body_bytes<want)want=(size_t)(65536-p->body_bytes);
+            if(ps->sample&&sample_cap-p->body_bytes<want)want=(size_t)(sample_cap-p->body_bytes);
             int r=SSL_read(p->tls,buffer,(int)want);
             if(r<=0){if(ssl_retry(p,r))return;
                 bool closed=SSL_get_error(p->tls,r)==SSL_ERROR_ZERO_RETURN;
@@ -411,8 +413,8 @@ void dpi_probe_step(struct dpi_probes *ps,unsigned i,short revents,uint64_t now,
             }
             if(p->headers_done&&off<(size_t)r&&dpi_probe_body(p,buffer+off,(size_t)r-off)){
                 p->failure=DPI_PROBE_FAILURE_APPLICATION;complete(ps,i,now,fn,ctx,false);return;}
-            if(ps->sample&&p->headers_done&&p->body_bytes>=65536){
-                /* A server may ignore Range. This is prefix reachability, not
+            if(ps->sample&&p->headers_done&&p->body_bytes>=sample_cap){
+                /* This tests prefix reachability, not necessarily
                  * full-body proof for the per-target learner. */
                 p->sample_prefix=!(p->chunk_done||(p->length_known&&p->content_length==p->body_bytes));
                 complete(ps,i,now,fn,ctx,true);return;

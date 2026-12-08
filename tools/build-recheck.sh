@@ -45,6 +45,8 @@ PY
         -o "$stage/bin/adapter" "$helper/main.go" "$helper/panel.go"
     cp "$(go env GOROOT)/LICENSE" "$stage/licenses/go-BSD.txt"
     cp "$src/integration/steer/COPYING" "$stage/licenses/adapter-GPL-3.0.txt"
+    cp "$src/NOTICE-preset-domains" "$stage/licenses/preset-domains-NOTICE.txt"
+    cp "$src/LICENSE-APACHE-2.0" "$stage/licenses/preset-domains-Apache-2.0.txt"
     (cd "$src" && find vendor -type f \( -iname 'license*' -o -iname 'notice*' -o -name COPYING \) \
         -exec cp --parents -t "$stage/licenses/" '{}' +)
     "$S2P" lint --official --arch "$arch" "$stage"

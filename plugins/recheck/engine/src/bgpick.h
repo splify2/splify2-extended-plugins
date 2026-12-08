@@ -2,18 +2,23 @@
 #define RECHECK_BGPICK_H
 #include "probe.h"
 #include <sys/types.h>
-#define BG_GROUPS 2
+enum bg_group_id { BG_SITES, BG_YOUTUBE, BG_CDN, BG_GROUPS };
+enum bg_lane_id { BG_TCP_SITES, BG_TCP_YOUTUBE, BG_TCP_CDN, BG_QUIC_SITES, BG_QUIC_YOUTUBE, BG_LANES };
 #define BG_HOSTS 40
-#define BG_SAMPLE 3
 #define BG_PROFILES 15 /* longest catalog row, without the NULL end */
-#define BG_LANES (BG_GROUPS * 2) /* sites/youtube for TCP, then for QUIC v1 */
-#define BG_ATTEMPT_LIMIT 240u
-#define BG_ROUND_MS 1200000u /* 20 min: 3 hosts x ~13 shapes x 4 lanes, 200 ms pacing */
-#define BG_PACKET_LIMIT 6144u
+#define BG_PACE_MS 200u
+#define BG_PROBE_MS 6000u
+#define BG_DNS_SECONDS 120u
+#define BG_ATTEMPT_LIMIT 2200u /* 2080 slots for three custom groups of 40 + retries */
+#define BG_ROUND_MS 14400000u /* 4h: DNS + 2080 x (6s timeout + pacing) + slack */
+#define BG_LEG_PACKET_LIMIT 64u /* NFQUEUE prefix and generated packets, not wire traffic */
+#define BG_PACKET_LIMIT (BG_ATTEMPT_LIMIT * BG_LEG_PACKET_LIMIT)
 #define BG_COOLDOWN 900000u
-struct bg_result { unsigned profile,ok,total; uint64_t at; };
+#define BG_JSON_CAP 1024u
+#define BG_CDN_BYTES (24u * 1024u)
+struct bg_result { unsigned profile,ok,total,direct,dead,hosts; uint64_t at; bool no_bypass; };
 struct bg_group {
-    char hosts[BG_HOSTS][254]; unsigned count,offset; bool custom;
+    char hosts[BG_HOSTS][254]; unsigned count; bool custom;
 };
 struct bg_lane {
     struct bg_result result;
@@ -24,9 +29,10 @@ struct bgpick {
     struct bg_lane lanes[BG_LANES];
     struct bg_result pending[BG_LANES];
     uint32_t epoch;
-    struct dpi_target targets[BG_GROUPS][BG_SAMPLE];
+    struct dpi_target targets[BG_GROUPS][BG_HOSTS];
     struct dpi_probes probes; /* private legs, borrowed TLS and QUIC contexts */
-    unsigned hours,lane,h,profile,score,packets,attempts;
+    uint64_t candidates,covered; /* host masks for the current lane */
+    unsigned hours,lane,h,profile,score,packets,leg_packets,attempts;
     uint64_t due,earliest,end,pace,started;
     pid_t resolver; int pipe;
     bool running,resolving;

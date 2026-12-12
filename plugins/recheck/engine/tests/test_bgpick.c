@@ -2,14 +2,76 @@
 #define _GNU_SOURCE
 #include "../src/bgpick.h"
 #include <assert.h>
+#include <netdb.h>
+#include <poll.h>
 #include <stdlib.h>
 static int fake_start(struct dpi_probes *,const struct dpi_leg *,const char *,uint32_t);
 static void fake_step(struct dpi_probes *,unsigned,short,uint64_t,dpi_probe_fn,void *);
+static int fake_getaddrinfo(const char *,const char *,const struct addrinfo *,struct addrinfo **);
+static void fake_freeaddrinfo(struct addrinfo *);
 #define dpi_probe_start fake_start
 #define dpi_probe_step fake_step
+#define getaddrinfo fake_getaddrinfo
+#define freeaddrinfo fake_freeaddrinfo
 #include "../src/bgpick.c"
 #undef dpi_probe_start
 #undef dpi_probe_step
+#undef getaddrinfo
+#undef freeaddrinfo
+
+static int fake_getaddrinfo(const char *host,const char *service,const struct addrinfo *hints,struct addrinfo **out){
+    static struct sockaddr_in ip4[2];
+    static struct sockaddr_in6 ip6;
+    static struct addrinfo rr[3];
+    assert(!service&&hints->ai_socktype==SOCK_STREAM);
+    if(strcmp(host,"good.test.")&&strcmp(host,"fake.test."))return EAI_NONAME;
+    assert(inet_pton(AF_INET,"198.19.1.2",&ip4[0].sin_addr)==1);
+    assert(inet_pton(AF_INET6,"fdfe:dcba:9876::1",&ip6.sin6_addr)==1);
+    assert(inet_pton(AF_INET,"192.0.2.7",&ip4[1].sin_addr)==1);
+    rr[0]=(struct addrinfo){.ai_family=AF_INET,.ai_addr=(struct sockaddr *)&ip4[0],.ai_next=&rr[1]};
+    rr[1]=(struct addrinfo){.ai_family=AF_INET6,.ai_addr=(struct sockaddr *)&ip6,
+        .ai_next=!strcmp(host,"good.test.")?&rr[2]:NULL};
+    rr[2]=(struct addrinfo){.ai_family=AF_INET,.ai_addr=(struct sockaddr *)&ip4[1]};
+    *out=rr;
+    return 0;
+}
+static void fake_freeaddrinfo(struct addrinfo *r){assert(r);}
+
+static void resolver(void){
+    static struct bgpick b;
+    assert(!bg_init(&b,NULL,NULL,6));
+    b.group[BG_SITES].count=3;
+    strcpy(b.group[BG_SITES].hosts[0],"good.test");
+    strcpy(b.group[BG_SITES].hosts[1],"fake.test");
+    strcpy(b.group[BG_SITES].hosts[2],"v6.test");
+    b.group[BG_YOUTUBE].count=1;
+    strcpy(b.group[BG_YOUTUBE].hosts[0],"good.test");
+    b.group[BG_CDN].count=1;
+    strcpy(b.group[BG_CDN].hosts[0],"fake.test");
+
+    char script[]="/tmp/bgpick-resolve-XXXXXX";
+    int fd=mkstemp(script);assert(fd>=0);
+    const char stub[]="#!/bin/sh\n"
+        "[ \"$*\" = 'resolve --timeout 60000 --spec /tmp/spec.test --state-dir /tmp/state.test good.test fake.test v6.test good.test fake.test' ] || exit 2\n"
+        "printf 'good.test\\t198.18.1.2\\ngood.test\\t2001:db8::7\\ngood.test\\t192.0.2.8\\n"
+        "fake.test\\tfdfe:dcba:9876::1\\nfake.test\\t::ffff:198.19.0.1\\n"
+        "v6.test\\t2001:db8::8\\n'\nexit 1\n";
+    assert(write(fd,stub,sizeof(stub)-1)==(ssize_t)sizeof(stub)-1&&!fchmod(fd,0700));close(fd);
+    b.resolve_spec="/tmp/spec.test";b.resolve_state="/tmp/state.test";
+    const char *bins[]={NULL,script,"/nonexistent/steer"};
+    for(unsigned i=0;i<3;++i){
+        b.resolve_bin=bins[i];assert(!resolve_start(&b,17));
+        struct pollfd p={.fd=b.pipe,.events=POLLIN};
+        assert(poll(&p,1,5000)==1&&(p.revents&POLLIN));
+        resolved_hosts a;assert(read(b.pipe,a,sizeof(a))==sizeof(a));
+        assert(a[BG_SITES][0].family==(i==2?0:4));
+        if(i<2)assert(a[BG_SITES][0].bytes[3]==7+i&&a[BG_YOUTUBE][0].family==4);
+        assert(!a[BG_SITES][1].family&&!a[BG_CDN][0].family);
+        assert(a[BG_SITES][2].family==(i==1?6:0));
+        bg_close(&b);
+    }
+    unlink(script);
+}
 
 static void configure(struct bgpick *b,const char *text,bool valid){
     char path[]="/tmp/bgpick-config-XXXXXX";int fd=mkstemp(path);assert(fd>=0);
@@ -173,7 +235,16 @@ int main(void){
     test_reply(&b,(struct dpi_probe_result){0});
     struct dpi_probe_result r=reply();r.body_complete=false;r.unique_bytes=BG_CDN_BYTES-1;test_reply(&b,r);
     assert(b.profile==1&&b.h==1);r.unique_bytes=BG_CDN_BYTES;test_reply(&b,r);
-    assert(!b.running&&b.lanes[BG_TCP_CDN].result.dead==1&&b.lanes[BG_TCP_CDN].result.ok==1);
-    scoring();threshold();worst_case(false);worst_case(true);
-    puts("bgpick: full sets, control/union/dead, no-bypass threshold, freeze and worst-case budgets passed");
+    assert(!b.running&&!b.lanes[BG_TCP_CDN].result.dead&&b.lanes[BG_TCP_CDN].result.ok==1);
+    assert(b.lanes[BG_TCP_CDN].result.unresolved==1&&b.lanes[BG_TCP_CDN].result.hosts==1);
+    char json[BG_JSON_CAP];assert(bg_json(&b,json,sizeof(json))<(int)sizeof(json));
+    assert(strstr(json,"\"dead\":0,\"hosts\":1,\"unresolved\":1"));
+    arm(&b);b.end=10000;
+    for(unsigned g=0;g<BG_GROUPS;++g)for(unsigned h=0;h<b.group[g].count;++h)b.targets[g][h].family=0;
+    for(unsigned now=0;b.running&&now<5000;now+=20)bg_tick(&b,now,b.epoch,NULL,0,false,0);
+    assert(!b.running&&!b.attempts);
+    assert(b.lanes[BG_TCP_SITES].result.unresolved==b.group[BG_SITES].count&&
+           !b.lanes[BG_TCP_SITES].result.hosts&&!b.lanes[BG_TCP_SITES].result.no_bypass);
+    resolver();scoring();threshold();worst_case(false);worst_case(true);
+    puts("bgpick: resolver, unresolved, full sets, control/union/dead, no-bypass threshold, freeze and budgets passed");
 }

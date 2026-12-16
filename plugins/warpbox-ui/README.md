@@ -1,41 +1,56 @@
-# warpbox-ui — WARP во вкладке «Плагины»
+# warpbox-ui для Andromeda
 
-Панельная часть WARP: плагин `splify2-extended-plugins`, GPL-3.0. Ядровая часть — плагин `warpbox` из репозитория steer
-(вид `warp`, регистрация, подбор, хук `expand`); этот плагин требует его (`requires.plugins`) и ничего не делает с ядром сам.
+> Прежняя панель splify2 скоро закроется. Проект переходит на [SteerUI](https://github.com/splify2/releases/tree/steerui-dist). Подробности перехода для текущих пользователей появятся в [README](https://github.com/splify2/splify2-extended-plugins).
 
-**Почему два плагина, а не один.** SDK позволяет одному плагину нести и ядровую, и панельную часть, но `warpbox`
-собирается и выпускается вместе с steer (он поставляется из семени ядра и обновляется с ним), а панель и её словари
-живут в репозитории расширений и выходят в своём ритме. Разделение держит ядро без интерфейсного кода, а панель — без
-привязки к выпуску ядра.
+Плагин показывает состояние выходов WARP и добавляет их настройки в интерфейс прежней панели. Туннелями управляет плагин Steer `warpbox`.
 
-## Что даёт
+[Чат в Telegram](https://t.me/ssplify) · [GitHub Issues](https://github.com/splify2/splify2-extended-plugins/issues) · [Поддержать проект](https://pay.cloudtips.ru/p/fb925110)
 
-| Где | Что |
-|---|---|
-| карточка плагина | выходы WARP: состояние, туннели (точка, колония, страна, задержка), число туннелей, выбор туннеля, протокол, страна, подбор точек, создание и удаление выхода; настройки «для новых выходов» |
-| блок «Куда» правила (`outputKind.ruleTarget`) | выходы WARP пилюлями, правка ключей на месте |
-| «Доска» (`boardTile`) | плитка: сколько туннелей работает |
-| мастер первой настройки (`setupVia`) | ветка «WARP», доступна, пока стоит плагин `warpbox` |
-| значки (`badge`) | MASQUE |
+## Установка
 
-Состояние идёт из `status` (`status.outputs.<выход>.group.warp`), правки — через `host.core.edit` (спека), подбор точек —
-методом `scan` (задание на роутере, итог — `scan_state`). Конфигов туннелей, регистраций Cloudflare и спеки на диске
-плагин не читает: границу API держит `s2p lint --official`.
-
-## Методы
-
-| Метод | Что |
-|---|---|
-| `scan {group}` | запустить подбор точек входа (`steer warp-scan`), в фоне |
-| `scan_state {group}` | идёт ли подбор, когда закончился, итог или причина неудачи |
-| `defaults_get` / `defaults_set` | настройки «для новых выходов» (схема `settings.schema.json`) |
-
-## Сборка и проверка
+На вкладке **Плагины** проверьте `warpbox` и установите `warpbox-ui`. [Манифест](plugin.json) требует `warpbox ^2.1`, `host-api ^1.0` и `splify2-api ^1.0`. Проверьте состояние обоих плагинов по SSH.
 
 ```sh
-npm install --no-save @splify2/plugin-api preact vite typescript   # плагин-api — из plugin-sdk/packages/plugin-api, пока не опубликован
-npm run check && npm test       # типы и чистая логика
-sh tests/rpc.sh                 # методы на заглушке хоста plugin-sdk
-s2p lint --official .           # граница API
-s2p build . --unsigned          # .s2p
+steer plugin status warpbox
+steer plugin status warpbox-ui
 ```
+
+## Поддержка
+
+[Telegram](https://t.me/ssplify) · [GitHub Issues](https://github.com/splify2/splify2-extended-plugins/issues) · [CloudTips](https://pay.cloudtips.ru/p/fb925110)
+
+Укажите версии обоих плагинов, Steer и Andromeda. Не прикладывайте ключи туннелей.
+
+## Настройка выхода
+
+В карточке **WARP** создайте выход, задайте число туннелей и способ выбора. В правиле откройте **Куда** и выберите этот выход. Для новых выходов в [настройках](settings.schema.json) доступны протоколы `awg` и `masque`, от 1 до 255 туннелей и режимы `latency` или `order`.
+
+[Интерфейс](ui-src/index.tsx) читает состояние через `status.outputs` и записывает изменения через `host.core.edit`. [Обработчик RPC](rpc/warpbox) предоставляет четыре метода.
+
+| Метод | Права | Действие |
+|---|---|---|
+| `scan {group}` | write | Запускает фоновый подбор точек входа |
+| `scan_state {group}` | read | Возвращает ход и результат подбора |
+| `defaults_get` | read | Читает настройки новых выходов |
+| `defaults_set` | write | Сохраняет настройки новых выходов |
+
+## Для разработчиков
+
+Команды выполняются из `plugins/warpbox-ui/`. Нужны Node.js, npm, соседний клон [SDK](https://github.com/splify2/plugin-sdk) и `s2p` в `PATH`. Пакет `@splify2/plugin-api` берётся из SDK.
+
+```sh
+export PLUGIN_SDK="$(cd ../../../plugin-sdk && pwd)"
+(cd "$PLUGIN_SDK/packages/plugin-api" && npm install && npm run build)
+npm install --no-save "$PLUGIN_SDK/packages/plugin-api" preact@^10.29.7 vite@^7 typescript@~6.0.2 esbuild
+npm run check
+npm test
+sh tests/rpc.sh
+s2p lint --official .
+s2p build . --unsigned
+```
+
+[Сборка в CI](../../.github/workflows/release.yml) · [Настройки Vite](vite.config.ts) · [Host API](https://github.com/splify2/plugin-sdk/blob/main/docs/host-api.md)
+
+## Лицензия
+
+В [манифесте](plugin.json) указана GPL-3.0-only.
